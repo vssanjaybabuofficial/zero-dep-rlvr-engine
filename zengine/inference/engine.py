@@ -138,7 +138,9 @@ class LLMEngine:
         )
         last = torch.tensor(qlens, device=dev).cumsum(0) - 1
         logits = self.model.compute_logits(hidden[last])
-        tokens, logprobs = sample(logits, [s.params for s in batch], self.generator)
+        params = [s.params for s in batch]
+        histories = [s.token_ids for s in batch] if any(p.repetition_penalty != 1.0 for p in params) else None
+        tokens, logprobs = sample(logits, params, self.generator, histories)
 
         finished = []
         for seq, t, lp in zip(batch, tokens.tolist(), logprobs.tolist()):

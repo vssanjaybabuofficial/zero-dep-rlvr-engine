@@ -3,6 +3,7 @@ sharding tensors for tensor parallelism on the fly."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import torch
@@ -57,6 +58,11 @@ def from_pretrained(
 ) -> Transformer:
     """Build a model from a HF directory (``config.json`` + ``*.safetensors``)."""
     cfg = ModelConfig.from_hf(path)
+    gen_cfg = Path(path) / "generation_config.json"
+    if gen_cfg.exists():  # models often list extra stop tokens here (e.g. Qwen's <|endoftext|>)
+        eos = json.loads(gen_cfg.read_text()).get("eos_token_id")
+        eos = eos if isinstance(eos, list) else [] if eos is None else [eos]
+        cfg.eos_token_id = sorted(set(cfg.eos_token_id) | set(eos))
     with torch.device("meta"):
         model = Transformer(cfg)
     model = model.to_empty(device=device).to(dtype)

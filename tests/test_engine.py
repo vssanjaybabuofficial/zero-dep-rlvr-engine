@@ -61,3 +61,25 @@ def test_sampler_filters():
     assert lp.item() == 0.0  # the only allowed token has probability 1
     toks = {sample(logits, [SamplingParams(top_k=2)], g)[0].item() for _ in range(50)}
     assert toks == {1, 2}
+
+
+def test_repetition_penalty_min_p_and_generation_config(tmp_path):
+    import json
+
+    from zengine.inference.sampler import apply_repetition_penalty
+
+    logits = torch.tensor([[2.0, -2.0, 1.0]])
+    out = apply_repetition_penalty(logits.clone(), [[0, 1, 1]], [2.0])
+    assert torch.equal(out, torch.tensor([[1.0, -4.0, 1.0]]))
+    # min_p=0.5 keeps only tokens with prob >= half the max prob
+    g = torch.Generator().manual_seed(0)
+    lg = torch.log(torch.tensor([[0.5, 0.3, 0.2]]))
+    toks = {sample(lg, [SamplingParams(min_p=0.5)], g)[0].item() for _ in range(100)}
+    assert toks == {0, 1}
+
+    (tmp_path / "generation_config.json").write_text(json.dumps(
+        {"do_sample": True, "temperature": 0.7, "top_p": 0.8, "top_k": 20, "repetition_penalty": 1.05}))
+    sp = SamplingParams.from_generation_config(tmp_path, max_tokens=9)
+    assert (sp.temperature, sp.top_p, sp.top_k, sp.repetition_penalty, sp.max_tokens) == (0.7, 0.8, 20, 1.05, 9)
+    (tmp_path / "generation_config.json").write_text(json.dumps({"do_sample": False}))
+    assert SamplingParams.from_generation_config(tmp_path).temperature == 0.0
