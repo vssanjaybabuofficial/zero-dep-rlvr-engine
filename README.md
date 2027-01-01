@@ -14,6 +14,8 @@ One small, readable codebase that does both halves of modern LLM post-training:
 
 The only runtime dependency is `torch`. `triton` is optional and used automatically on CUDA. There is no `transformers`, `vllm`, `deepspeed`, `accelerate`, `safetensors` or `tokenizers` dependency.
 
+Tested against Hugging Face on real checkpoints: greedy generations from Qwen2.5-0.5B-Instruct match `transformers.generate` token for token, and tokenization matches `tokenizers` exactly for Qwen2.5, Llama-3.2, DeepSeek-R1-Distill and GPT-2.
+
 ```
 prompts ──► [ LLMEngine ] ──► completions ──► [ verifiers ] ──► rewards
                ▲  paged KV · continuous batching · TP              │
@@ -28,8 +30,9 @@ Rollouts run on the same `nn.Module` that is being trained, so every rollout use
 | Area | What's there |
 |---|---|
 | **Model** | Llama / Qwen2 family: RMSNorm, GQA, SwiGLU, RoPE (default, linear, Llama-3 scaling), q/k/v bias, tied embeddings. Logits match HF `transformers` (parity tests included). |
+| **Tokenizer** | Built-in byte-level BPE that loads HF `tokenizer.json` (Llama-3, Qwen2/2.5, DeepSeek-R1-Distill, GPT-2) and matches `tokenizers` output exactly. Special-token injection guard (`parse_special=False`). Chat templates render the checkpoint's own Jinja template if `jinja2` is installed, with built-in ChatML and Llama-3 renderers otherwise. |
 | **Checkpoints** | Built-in memory-mapped `safetensors` reader/writer. Loads HF directories directly and shards tensors per rank while loading. |
-| **Inference** | Paged KV cache with a block manager; continuous batching that mixes prefill and decode in one ragged batch; recompute preemption when memory runs out; greedy, temperature, top-k and top-p sampling with per-token logprobs; seeded and deterministic. |
+| **Inference** | Paged KV cache with a block manager; continuous batching that mixes prefill and decode in one ragged batch; recompute preemption when memory runs out; greedy, temperature, top-k, top-p, min-p and repetition-penalty sampling with per-token logprobs; the model author's defaults load from `generation_config.json`; seeded and deterministic. |
 | **Kernels** | Triton RMSNorm, SwiGLU and paged flash-decoding attention. Each has a pure-PyTorch reference fallback (CPU/MPS) and a reference-parity test. |
 | **Distributed** | Megatron-style tensor parallelism (column/row-parallel linears, vocab-parallel embedding) on `torch.distributed`. Collectives are autograd-aware, so the same code trains under TP. SPMD launch with `torchrun`. |
 | **RLVR** | Math (`\boxed{}`, LaTeX-aware normalization, exact fractions), code execution (per-test partial credit, resource limits, anti-forgery nonce), exact-match, regex-format and weighted composite verifiers. |
@@ -40,8 +43,12 @@ Rollouts run on the same `nn.Module` that is being trained, so every rollout use
 ```bash
 git clone https://github.com/vssanjaybabuofficial/zero-dep-rlvr-engine.git
 cd zero-dep-rlvr-engine
+python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"          # add ,triton on a CUDA machine
-pytest -q
+pytest -q                        # CPU suite, ~10s
+
+pip install -e ".[dev,parity]"   # optional: HF parity tests (transformers/tokenizers/jinja2, test-only)
+ZENGINE_NETWORK_TESTS=1 pytest -q -m network   # real-checkpoint tokenizer parity
 ```
 
 ## Quickstart
@@ -52,17 +59,22 @@ pytest -q
 import torch
 from zengine import LLMEngine, EngineConfig, SamplingParams
 from zengine.model import from_pretrained
+from zengine.tokenizer import load_tokenizer
 
-model = from_pretrained("/models/Qwen2.5-0.5B-Instruct", device="cuda", dtype=torch.bfloat16)
+path = "/models/Qwen2.5-0.5B-Instruct"
+model = from_pretrained(path, device="cuda", dtype=torch.bfloat16)
+tok = load_tokenizer(path)
+prompt = tok.apply_chat_template([{"role": "user", "content": "What is 17 * 23?"}], tokenize=True)
+
 engine = LLMEngine(model, EngineConfig(gpu_memory_utilization=0.5))
-outs = engine.generate([[151644, 872, 198]], SamplingParams(temperature=0.7, top_p=0.9, max_tokens=128))
-print(outs[0].token_ids, outs[0].logprobs[:5])
+outs = engine.generate([prompt], SamplingParams.from_generation_config(path, max_tokens=128))
+print(tok.decode(outs[0].token_ids, skip_special_tokens=True))
 ```
 
 With tensor parallelism, the same script runs on every rank:
 
 ```bash
-torchrun --nproc-per-node 2 examples/generate.py --model /models/Llama-3.2-1B --prompt "The capital of France is"
+torchrun --nproc-per-node 2 examples/generate.py --model /models/Llama-3.2-1B-Instruct --chat --prompt "Explain RLVR in one line"
 ```
 
 ### Train with verifiable rewards
@@ -74,8 +86,9 @@ verifier = CompositeVerifier([
     (MathVerifier(), 1.0),                                      # correctness
     (FormatVerifier(r"<think>.*</think>.*\\boxed\{"), 0.1),     # small format bonus
 ])
-trainer = GRPOTrainer(model, tokenizer, verifier,
-                      GRPOConfig(group_size=8, lr=1e-6, kl_coef=0.0, clip_eps_high=0.28, max_new_tokens=1024))
+trainer = GRPOTrainer(model, tok, verifier,
+                      GRPOConfig(group_size=8, lr=1e-6, kl_coef=0.0, clip_eps_high=0.28, max_new_tokens=1024,
+                                 use_chat_template=True, system_prompt="Reason step by step, then give \\boxed{answer}."))
 
 for batch in loader:                      # batch: [{"prompt": ..., "answer": ...}, ...]
     metrics = trainer.train_step(batch)   # rollout -> verify -> advantages -> update
@@ -104,7 +117,7 @@ zengine/
   inference/             block manager, scheduler, sampler, LLMEngine
   rlvr/                  verifiers, GRPO loss, trainer
   utils/safetensors.py   dependency-free safetensors I/O
-  tokenizer.py           byte and char tokenizers (BPE is on the roadmap)
+  tokenizer/             HF byte-level BPE, Rust-regex translation, chat templates
 examples/                generate, throughput benchmark, toy RLVR
 tests/                   CPU tests; Triton tests run on CUDA; HF parity if transformers is installed
 ```
@@ -113,7 +126,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for design notes.
 
 ## Roadmap
 
-- [ ] Zero-dependency byte-level BPE tokenizer (load `tokenizer.json`) and chat templates
+- [x] Zero-dependency byte-level BPE tokenizer (load `tokenizer.json`) and chat templates
+- [ ] SentencePiece/byte-fallback tokenizers (Llama-2, Mistral, Gemma)
 - [ ] Triton prefill (varlen flash) attention, plus split-K decode for long contexts
 - [ ] CUDA graphs for decode steps
 - [ ] Prefix caching (shared prompt blocks across a GRPO group)
