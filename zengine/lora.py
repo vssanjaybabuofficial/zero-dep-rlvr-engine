@@ -164,15 +164,16 @@ def save_lora(model: nn.Module, path: str | Path, metadata: dict[str, str] | Non
 
 
 @torch.no_grad()
-def load_lora(model: nn.Module, path_or_state: str | Path | dict[str, torch.Tensor]) -> None:
-    """Load *unsharded* adapter tensors, slicing each to this rank's shard."""
+def load_lora(model: nn.Module, path_or_state: str | Path | dict[str, torch.Tensor], sharded: bool = False) -> None:
+    """Load adapter tensors. Unsharded tensors (the default) are sliced to
+    this rank's shard; ``sharded=True`` loads a rank's own saved shards as-is."""
     state = path_or_state if isinstance(path_or_state, dict) else load_file(path_or_state)
     mods = dict(lora_modules(model))
     seen = set()
     for key, full in state.items():
         mod_name, pname = key.rsplit(".", 1)
         m = mods[mod_name]
-        getattr(m, pname).copy_(m.shard_loader(pname, full))
+        getattr(m, pname).copy_(full if sharded else m.shard_loader(pname, full))
         seen.add(key)
     missing = [f"{n}.{p}" for n in mods for p in ("lora_A", "lora_B") if f"{n}.{p}" not in seen]
     if missing:

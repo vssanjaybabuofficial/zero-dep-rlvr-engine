@@ -9,6 +9,7 @@ same loop work unchanged on every rank.
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 import math
 import random
 import time
@@ -19,7 +20,9 @@ import torch
 
 from zengine.inference.engine import EngineConfig, LLMEngine
 from zengine.inference.sampler import SamplingParams
-from zengine.lora import disable_lora, has_lora
+from zengine.distributed.parallel import tp_rank, tp_size
+from zengine.lora import disable_lora, has_lora, load_lora, save_lora
+from zengine.utils.safetensors import load_file, save_file
 from zengine.model.llama import Transformer
 from zengine.rlvr.grpo import chunked_token_logprobs, group_advantages, policy_loss, token_logprobs
 from zengine.rlvr.verifiers import Verifier, verify_batch
@@ -252,11 +255,56 @@ class GRPOTrainer:
         metrics["time_step_s"] = time.perf_counter() - t0
         return metrics
 
-    def evaluate(self, examples: list[dict], max_new_tokens: int | None = None) -> float:
-        """Greedy pass@1 mean reward."""
+    # ----------------------------------------------------------- checkpoints
+    def save_checkpoint(self, path: str | Path) -> Path:
+        """Save trainable weights (LoRA adapters, or the full model), optimizer
+        state, step counter and RNG states, so training resumes exactly."""
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        rank, world = tp_rank(), tp_size()
+        suffix = f".rank{rank}" if world > 1 else ""
+        if has_lora(self.model):
+            save_lora(self.model, path / f"adapter{suffix}.safetensors")
+        else:
+            state = {k: v for k, v in self.model.state_dict().items()
+                     if not (self.model.cfg.tie_word_embeddings and k == "lm_head.weight")}
+            save_file(state, path / f"model{suffix}.safetensors")
+        torch.save({
+            "optimizer": self.optimizer.state_dict(),
+            "global_step": self.global_step,
+            "py_rng": self.rng.getstate(),
+            "torch_rng": torch.get_rng_state(),
+            "engine_rng": self.engine.generator.get_state(),
+            "tp_size": world,
+        }, path / f"trainer_state{suffix}.pt")
+        return path
+
+    def load_checkpoint(self, path: str | Path) -> None:
+        path = Path(path)
+        rank, world = tp_rank(), tp_size()
+        suffix = f".rank{rank}" if world > 1 else ""
+        if has_lora(self.model):
+            load_lora(self.model, path / f"adapter{suffix}.safetensors", sharded=world > 1)
+        else:
+            self.model.load_state_dict(load_file(path / f"model{suffix}.safetensors"), strict=False)
+        state = torch.load(path / f"trainer_state{suffix}.pt", weights_only=False)
+        if state.get("tp_size", 1) != world:
+            raise ValueError(f"checkpoint was saved with tp_size={state.get('tp_size')}, running with {world}")
+        self.optimizer.load_state_dict(state["optimizer"])
+        self.global_step = state["global_step"]
+        self.rng.setstate(state["py_rng"])
+        torch.set_rng_state(state["torch_rng"])
+        self.engine.generator.set_state(state["engine_rng"])
+
+    def evaluate(self, examples: list[dict], max_new_tokens: int | None = None,
+                 verifier: Verifier | None = None, return_outputs: bool = False):
+        """Greedy pass@1 mean reward. Pass a correctness-only ``verifier`` to
+        report accuracy when the training reward includes shaping bonuses."""
         self.model.eval()
         prompts = [self.encode_prompt(ex) for ex in examples]
         sp = SamplingParams(temperature=0.0, max_tokens=max_new_tokens or self.cfg.max_new_tokens)
         outs = self.engine.generate(prompts, sp)
         texts = [self._decode(o.token_ids) for o in outs]
-        return sum(verify_batch(self.verifier, texts, examples, self.cfg.verifier_workers)) / len(examples)
+        scores = verify_batch(verifier or self.verifier, texts, examples, self.cfg.verifier_workers)
+        mean = sum(scores) / len(examples)
+        return (mean, texts, scores) if return_outputs else mean
