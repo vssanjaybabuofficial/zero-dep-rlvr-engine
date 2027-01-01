@@ -34,7 +34,7 @@ DEFAULT_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj
 
 
 class LoRALinear(nn.Module):
-    def __init__(self, base: nn.Module, r: int, alpha: float, dropout: float = 0.0):
+    def __init__(self, base: nn.Module, r: int, alpha: float, dropout: float = 0.0, dtype: torch.dtype | None = None):
         super().__init__()
         if isinstance(base, ColumnParallelLinear):
             if base.gather_output:
@@ -51,8 +51,9 @@ class LoRALinear(nn.Module):
         self.r = r
         self.scaling = alpha / r
         w = base.weight
-        self.lora_A = nn.Parameter(torch.empty(a_shape, device=w.device, dtype=w.dtype))
-        self.lora_B = nn.Parameter(torch.zeros(b_shape, device=w.device, dtype=w.dtype))
+        dt = dtype or w.dtype  # e.g. fp32 adapters on an fp16 frozen base (use with autocast)
+        self.lora_A = nn.Parameter(torch.empty(a_shape, device=w.device, dtype=dt))
+        self.lora_B = nn.Parameter(torch.zeros(b_shape, device=w.device, dtype=dt))
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
         self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
         self.enabled = True
@@ -97,16 +98,21 @@ def apply_lora(
     alpha: float = 32.0,
     dropout: float = 0.0,
     targets: tuple[str, ...] = DEFAULT_TARGETS,
+    dtype: torch.dtype | None = None,
 ) -> nn.Module:
     """Wrap every linear whose attribute name is in ``targets`` and freeze all
     non-LoRA parameters. Call after loading base weights and before creating
-    the optimizer (the trainer optimizes only ``requires_grad`` parameters)."""
+    the optimizer (the trainer optimizes only ``requires_grad`` parameters).
+
+    ``dtype`` sets the adapter dtype. The usual mixed-precision setup is an
+    fp16/bf16 frozen base with fp32 adapters, trained under autocast
+    (``GRPOConfig(amp=...)``)."""
     model.requires_grad_(False)
     n = 0
     for module in list(model.modules()):
         for name, child in list(module.named_children()):
             if name in targets and isinstance(child, (ColumnParallelLinear, RowParallelLinear)):
-                setattr(module, name, LoRALinear(child, r, alpha, dropout))
+                setattr(module, name, LoRALinear(child, r, alpha, dropout, dtype))
                 n += 1
     if n == 0:
         raise ValueError(f"no layers matched targets {targets}")
@@ -164,15 +170,16 @@ def save_lora(model: nn.Module, path: str | Path, metadata: dict[str, str] | Non
 
 
 @torch.no_grad()
-def load_lora(model: nn.Module, path_or_state: str | Path | dict[str, torch.Tensor]) -> None:
-    """Load *unsharded* adapter tensors, slicing each to this rank's shard."""
+def load_lora(model: nn.Module, path_or_state: str | Path | dict[str, torch.Tensor], sharded: bool = False) -> None:
+    """Load adapter tensors. Unsharded tensors (the default) are sliced to
+    this rank's shard; ``sharded=True`` loads a rank's own saved shards as-is."""
     state = path_or_state if isinstance(path_or_state, dict) else load_file(path_or_state)
     mods = dict(lora_modules(model))
     seen = set()
     for key, full in state.items():
         mod_name, pname = key.rsplit(".", 1)
         m = mods[mod_name]
-        getattr(m, pname).copy_(m.shard_loader(pname, full))
+        getattr(m, pname).copy_(full if sharded else m.shard_loader(pname, full))
         seen.add(key)
     missing = [f"{n}.{p}" for n in mods for p in ("lora_A", "lora_B") if f"{n}.{p}" not in seen]
     if missing:

@@ -162,3 +162,56 @@ def test_trainer_with_all_memory_savers_still_learns():
     for _ in range(25):
         trainer.train_step(data)
     assert trainer.evaluate(data) > before
+
+
+def test_mixed_precision_training_learns_with_fp32_master_weights():
+    """bf16 autocast on CPU exercises the same code path as fp16/bf16 on GPU."""
+    from zengine.lora import apply_lora
+
+    torch.manual_seed(0)
+    tok = CharTokenizer("0123456789+=")
+    cfg = ModelConfig(vocab_size=tok.vocab_size, dim=64, n_layers=2, n_heads=4, n_kv_heads=2, ffn_dim=128,
+                      max_position_embeddings=32)
+    model = apply_lora(Transformer(cfg), r=8, alpha=16)
+    data = [{"prompt": "1+2=", "answer": "3"}, {"prompt": "4+4=", "answer": "8"}]
+    trainer = GRPOTrainer(model, tok, ExactMatchVerifier(prefix=True), GRPOConfig(
+        group_size=16, max_new_tokens=2, lr=1e-2, micro_batch_size=16, amp="bf16", verifier_workers=1,
+        engine=EngineConfig(block_size=4, num_kv_blocks=128)))
+    assert trainer.amp_dtype == torch.bfloat16 and trainer.scaler is None  # no loss scaling for bf16
+    before = trainer.evaluate(data)
+    for _ in range(25):
+        m = trainer.train_step(data)
+    assert all(p.dtype == torch.float32 for p in model.parameters())  # master weights stay fp32
+    assert m["grad_norm"] == m["grad_norm"]  # finite
+    assert trainer.evaluate(data) > before
+
+
+def test_amp_requires_fp32_master_weights():
+    import pytest
+
+    tok = CharTokenizer("01")
+    model = Transformer(ModelConfig(vocab_size=tok.vocab_size, dim=16, n_layers=1, n_heads=2, n_kv_heads=1,
+                                    ffn_dim=32, max_position_embeddings=16)).to(torch.bfloat16)
+    with pytest.raises(ValueError, match="fp32 master"):
+        GRPOTrainer(model, tok, ExactMatchVerifier(), GRPOConfig(amp="fp16", engine=EngineConfig(num_kv_blocks=8)))
+
+
+def test_half_precision_base_with_fp32_lora_under_autocast_learns():
+    from zengine.lora import apply_lora, lora_parameters
+
+    torch.manual_seed(0)
+    tok = CharTokenizer("0123456789+=")
+    cfg = ModelConfig(vocab_size=tok.vocab_size, dim=64, n_layers=2, n_heads=4, n_kv_heads=2, ffn_dim=128,
+                      max_position_embeddings=32)
+    model = apply_lora(Transformer(cfg).to(torch.bfloat16), r=8, alpha=16, dtype=torch.float32)
+    assert all(p.dtype == torch.float32 for p in lora_parameters(model))
+    assert all(p.dtype == torch.bfloat16 for n, p in model.named_parameters() if "lora_" not in n)
+    data = [{"prompt": "1+2=", "answer": "3"}, {"prompt": "4+4=", "answer": "8"}]
+    trainer = GRPOTrainer(model, tok, ExactMatchVerifier(prefix=True), GRPOConfig(
+        group_size=16, max_new_tokens=2, lr=1e-2, micro_batch_size=16, amp="bf16", kl_coef=0.01,
+        verifier_workers=1, engine=EngineConfig(block_size=4, num_kv_blocks=128)))
+    assert trainer.engine.kv_caches[0][0].dtype == torch.bfloat16  # half-precision KV cache
+    before = trainer.evaluate(data)
+    for _ in range(25):
+        trainer.train_step(data)
+    assert trainer.evaluate(data) > before

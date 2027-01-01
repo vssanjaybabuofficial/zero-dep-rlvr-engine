@@ -52,9 +52,11 @@ def swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
 store_kv = reference.store_kv
 
 
-def _prefill_supported(q: torch.Tensor) -> bool:
+def _prefill_supported(q: torch.Tensor, k_cache_dtype: torch.dtype) -> bool:
     if os.environ.get("ZENGINE_TRITON_PREFILL") != "1":
         return False
+    if q.dtype != k_cache_dtype:
+        return False  # e.g. fp16 queries under autocast with an fp32 cache
     if q.shape[-1] < 16:
         return False  # tl.dot needs every tile dimension >= 16
     if q.dtype == torch.bfloat16:
@@ -64,19 +66,51 @@ def _prefill_supported(q: torch.Tensor) -> bool:
 
 
 def paged_attention(q, k_cache, v_cache, block_tables, context_lens, query_lens, scale):
-    """See :func:`reference.paged_attention`. On CUDA, pure-decode batches use
-    the Triton flash-decoding kernel and batches containing prompts use the
-    Triton varlen prefill kernel (both read K/V straight from the pages)."""
+    """See :func:`reference.paged_attention`. On CUDA:
+
+    * pure-decode batches use the Triton flash-decoding kernel;
+    * with ``ZENGINE_TRITON_PREFILL=1``, batches with prompts use the Triton
+      varlen prefill kernel;
+    * otherwise mixed batches are split: decode rows go to the Triton decode
+      kernel and only prompt rows take the per-sequence reference path.
+      (Under continuous batching almost every step is mixed, because new
+      requests are admitted as others finish.)
+    """
     if _triton_ok(q) and _pow2(q.shape[-1]) and _pow2(k_cache.shape[1]):
-        cl = torch.tensor(context_lens, dtype=torch.int32, device=q.device)
         if all(ql == 1 for ql in query_lens):
+            cl = torch.tensor(context_lens, dtype=torch.int32, device=q.device)
             return _tk.paged_decode_attention(q, k_cache, v_cache, block_tables, cl, scale)
-        if _prefill_supported(q):
+        if _prefill_supported(q, k_cache.dtype):
+            cl = torch.tensor(context_lens, dtype=torch.int32, device=q.device)
             cu = torch.tensor([0, *query_lens], dtype=torch.int32, device=q.device).cumsum(0, dtype=torch.int32)
             return _tk.paged_prefill_attention(
                 q, k_cache, v_cache, block_tables, cu, cl, max(query_lens), scale
             )
+        dec = [i for i, ql in enumerate(query_lens) if ql == 1]
+        if dec:
+            return _split_mixed(q, k_cache, v_cache, block_tables, context_lens, query_lens, scale, dec)
     return reference.paged_attention(q, k_cache, v_cache, block_tables, context_lens, query_lens, scale)
+
+
+def _split_mixed(q, k_cache, v_cache, block_tables, context_lens, query_lens, scale, dec):
+    dev = q.device
+    starts = [0]
+    for ql in query_lens[:-1]:
+        starts.append(starts[-1] + ql)
+    pre = [i for i, ql in enumerate(query_lens) if ql != 1]
+    out = torch.empty_like(q)
+
+    dec_rows = torch.tensor([starts[i] for i in dec], device=dev)
+    dec_idx = torch.tensor(dec, device=dev)
+    cl = torch.tensor([context_lens[i] for i in dec], dtype=torch.int32, device=dev)
+    out[dec_rows] = _tk.paged_decode_attention(q[dec_rows], k_cache, v_cache, block_tables[dec_idx], cl, scale)
+
+    pre_rows = torch.cat([torch.arange(starts[i], starts[i] + query_lens[i], device=dev) for i in pre])
+    out[pre_rows] = reference.paged_attention(
+        q[pre_rows], k_cache, v_cache, block_tables[torch.tensor(pre, device=dev)],
+        [context_lens[i] for i in pre], [query_lens[i] for i in pre], scale,
+    )
+    return out
 
 
 __all__ = ["HAS_TRITON", "rms_norm", "swiglu", "store_kv", "paged_attention", "reference"]
