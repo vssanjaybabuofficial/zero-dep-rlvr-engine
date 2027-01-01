@@ -19,6 +19,7 @@ import torch
 
 from zengine.inference.engine import EngineConfig, LLMEngine
 from zengine.inference.sampler import SamplingParams
+from zengine.lora import disable_lora, has_lora
 from zengine.model.llama import Transformer
 from zengine.rlvr.grpo import group_advantages, policy_loss, token_logprobs
 from zengine.rlvr.verifiers import Verifier, verify_batch
@@ -83,7 +84,9 @@ class GRPOTrainer:
         self.cfg = cfg = config or GRPOConfig()
         eos = {tokenizer.eos_token_id, *model.cfg.eos_token_id} - {None}
         self.engine = LLMEngine(model, cfg.engine, eos_token_ids=sorted(eos))
-        if cfg.kl_coef > 0 and ref_model is None:
+        # With LoRA the frozen base *is* the reference policy, so no copy is kept.
+        self._ref_is_base = cfg.kl_coef > 0 and ref_model is None and has_lora(model)
+        if cfg.kl_coef > 0 and ref_model is None and not self._ref_is_base:
             ref_model = copy.deepcopy(model)
         self.ref_model = ref_model.eval().requires_grad_(False) if ref_model is not None else None
         self.optimizer = optimizer or torch.optim.AdamW(
@@ -198,7 +201,13 @@ class GRPOTrainer:
         ids, mask, adv = self._collate(rollouts)
         self.model.eval()
         old_lp = self._logprobs(self.model, ids)
-        ref_lp = self._logprobs(self.ref_model, ids) if self.ref_model is not None else None
+        if self.ref_model is not None:
+            ref_lp = self._logprobs(self.ref_model, ids)
+        elif self._ref_is_base:
+            with disable_lora(self.model):
+                ref_lp = self._logprobs(self.model, ids)
+        else:
+            ref_lp = None
 
         self.model.train()
         mb = cfg.micro_batch_size
