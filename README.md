@@ -1,3 +1,7 @@
+<div align="center">
+
+<img src="docs/assets/icons/pytorch.svg" height="72" alt="PyTorch">&nbsp;&nbsp;&nbsp;<picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/icons/nvidia-dark.svg"><img src="docs/assets/icons/nvidia-light.svg" height="72" alt="NVIDIA / Triton"></picture>
+
 # zero-dep-rlvr-engine
 
 **Zero-dependency PyTorch + Triton distributed inference and verifiable RLVR post-training engine.**
@@ -6,6 +10,40 @@
 ![python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![deps](https://img.shields.io/badge/runtime%20deps-torch%20only-brightgreen)
 ![license](https://img.shields.io/badge/license-Apache--2.0-lightgrey)
+
+<table align="center">
+<tr><td colspan="5" align="center"><sub>BUILT WITH</sub></td></tr>
+<tr>
+<td align="center" width="96"><a href="https://pytorch.org"><img src="docs/assets/icons/pytorch.svg" height="44" alt="PyTorch"></a><br><sub><b>PyTorch</b></sub></td>
+<td align="center" width="96"><a href="https://www.python.org"><img src="docs/assets/icons/python.svg" height="44" alt="Python"></a><br><sub><b>Python 3.10+</b></sub></td>
+<td align="center" width="96"><a href="https://triton-lang.org"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/icons/nvidia-dark.svg"><img src="docs/assets/icons/nvidia-light.svg" height="44" alt="NVIDIA"></picture></a><br><sub><b>CUDA · Triton</b></sub></td>
+<td align="center" width="96"><a href="https://pytest.org"><img src="docs/assets/icons/pytest.svg" height="44" alt="pytest"></a><br><sub><b>pytest</b></sub></td>
+<td align="center" width="96"><a href="https://github.com/features/actions"><img src="docs/assets/icons/github-actions.svg" height="44" alt="GitHub Actions"></a><br><sub><b>GitHub Actions</b></sub></td>
+</tr>
+</table>
+
+<table align="center">
+<tr><td colspan="4" align="center"><sub>RUNS CHECKPOINTS FROM</sub></td></tr>
+<tr>
+<td align="center" width="96"><a href="https://huggingface.co/Qwen"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/icons/qwen-dark.svg"><img src="docs/assets/icons/qwen-light.svg" height="44" alt="Qwen"></picture></a><br><sub><b>Qwen2 / 2.5</b></sub></td>
+<td align="center" width="96"><a href="https://huggingface.co/meta-llama"><img src="docs/assets/icons/meta.svg" height="44" alt="Meta Llama"></a><br><sub><b>Llama 3.x</b></sub></td>
+<td align="center" width="96"><a href="https://huggingface.co/deepseek-ai"><img src="docs/assets/icons/deepseek.svg" height="44" alt="DeepSeek"></a><br><sub><b>R1-Distill</b></sub></td>
+<td align="center" width="96"><a href="https://huggingface.co"><img src="docs/assets/icons/huggingface.svg" height="44" alt="Hugging Face"></a><br><sub><b>HF checkpoints</b></sub></td>
+</tr>
+</table>
+
+<table align="center">
+<tr><td colspan="3" align="center"><sub>RUNS ON</sub></td></tr>
+<tr>
+<td align="center" width="96"><a href="https://kernel.org"><img src="docs/assets/icons/linux.svg" height="44" alt="Linux"></a><br><sub><b>Linux</b></sub></td>
+<td align="center" width="96"><a href="https://developer.apple.com/metal/pytorch/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/icons/apple-dark.svg"><img src="docs/assets/icons/apple-light.svg" height="44" alt="macOS"></picture></a><br><sub><b>macOS (CPU/MPS)</b></sub></td>
+<td align="center" width="96"><a href="https://developer.nvidia.com/cuda-zone"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/icons/nvidia-dark.svg"><img src="docs/assets/icons/nvidia-light.svg" height="44" alt="NVIDIA GPU"></picture></a><br><sub><b>NVIDIA GPU</b></sub></td>
+</tr>
+</table>
+
+</div>
+
+---
 
 One small, readable codebase that does both halves of modern LLM post-training:
 
@@ -29,14 +67,14 @@ Rollouts run on the same `nn.Module` that is being trained, so every rollout use
 
 | Area | What's there |
 |---|---|
-| **Model** | Llama / Qwen2 family: RMSNorm, GQA, SwiGLU, RoPE (default, linear, Llama-3 scaling), q/k/v bias, tied embeddings. Logits match HF `transformers` (parity tests included). |
-| **Tokenizer** | Built-in byte-level BPE that loads HF `tokenizer.json` (Llama-3, Qwen2/2.5, DeepSeek-R1-Distill, GPT-2) and matches `tokenizers` output exactly. Special-token injection guard (`parse_special=False`). Chat templates render the checkpoint's own Jinja template if `jinja2` is installed, with built-in ChatML and Llama-3 renderers otherwise. |
-| **Checkpoints** | Built-in memory-mapped `safetensors` reader/writer. Loads HF directories directly and shards tensors per rank while loading. |
-| **Inference** | Paged KV cache with a block manager; continuous batching that mixes prefill and decode in one ragged batch; recompute preemption when memory runs out; greedy, temperature, top-k, top-p, min-p and repetition-penalty sampling with per-token logprobs; the model author's defaults load from `generation_config.json`; seeded and deterministic. |
-| **Kernels** | Triton RMSNorm, SwiGLU and paged flash-decoding attention. Each has a pure-PyTorch reference fallback (CPU/MPS) and a reference-parity test. |
-| **Distributed** | Megatron-style tensor parallelism (column/row-parallel linears, vocab-parallel embedding) on `torch.distributed`. Collectives are autograd-aware, so the same code trains under TP. SPMD launch with `torchrun`. |
-| **RLVR** | Math (`\boxed{}`, LaTeX-aware normalization, exact fractions), code execution (per-test partial credit, resource limits, anti-forgery nonce), exact-match, regex-format and weighted composite verifiers. |
-| **GRPO** | Group-relative advantages (optional std scaling, as in Dr. GRPO), clipped ratio with DAPO clip-higher, k3 KL to a frozen reference, token- or sequence-mean loss, micro-batched gradient accumulation with global normalization, zero-variance group filtering. |
+| <img src="docs/assets/icons/pytorch.svg" height="18" alt="PyTorch"> **Model** | Llama / Qwen2 family: RMSNorm, GQA, SwiGLU, RoPE (default, linear, Llama-3 scaling), q/k/v bias, tied embeddings. Logits match HF `transformers` (parity tests included). |
+| <img src="docs/assets/icons/huggingface.svg" height="18" alt="Hugging Face"> **Tokenizer** | Built-in byte-level BPE that loads HF `tokenizer.json` (Llama-3, Qwen2/2.5, DeepSeek-R1-Distill, GPT-2) and matches `tokenizers` output exactly. Special-token injection guard (`parse_special=False`). Chat templates render the checkpoint's own Jinja <img src="docs/assets/icons/jinja.svg" height="18" alt="Jinja"> template if `jinja2` is installed, with built-in ChatML and Llama-3 renderers otherwise. |
+| <img src="docs/assets/icons/huggingface.svg" height="18" alt="Hugging Face"> **Checkpoints** | Built-in memory-mapped `safetensors` reader/writer. Loads HF directories directly and shards tensors per rank while loading. |
+| <img src="docs/assets/icons/pytorch.svg" height="18" alt="PyTorch"> **Inference** | Paged KV cache with a block manager; continuous batching that mixes prefill and decode in one ragged batch; recompute preemption when memory runs out; greedy, temperature, top-k, top-p, min-p and repetition-penalty sampling with per-token logprobs; the model author's defaults load from `generation_config.json`; seeded and deterministic. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/icons/nvidia-dark.svg"><img src="docs/assets/icons/nvidia-light.svg" height="18" alt="NVIDIA"></picture> **Kernels** | Triton RMSNorm, SwiGLU and paged flash-decoding attention. Each has a pure-PyTorch reference fallback (CPU/MPS) and a reference-parity test. |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/icons/nvidia-dark.svg"><img src="docs/assets/icons/nvidia-light.svg" height="18" alt="NVIDIA"></picture> **Distributed** | Megatron-style tensor parallelism (column/row-parallel linears, vocab-parallel embedding) on `torch.distributed`. Collectives are autograd-aware, so the same code trains under TP. SPMD launch with `torchrun`. |
+| <img src="docs/assets/icons/python.svg" height="18" alt="Python"> **RLVR** | Math (`\boxed{}`, LaTeX-aware normalization, exact fractions), code execution (per-test partial credit, resource limits, anti-forgery nonce), exact-match, regex-format and weighted composite verifiers. |
+| <img src="docs/assets/icons/pytorch.svg" height="18" alt="PyTorch"> **GRPO** | Group-relative advantages (optional std scaling, as in Dr. GRPO), clipped ratio with DAPO clip-higher, k3 KL to a frozen reference, token- or sequence-mean loss, micro-batched gradient accumulation with global normalization, zero-variance group filtering. |
 
 ## Install
 
@@ -143,4 +181,6 @@ Pre-alpha. `develop` is the integration branch; `main` only receives reviewed re
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+<img src="docs/assets/icons/apache.svg" height="20" alt="Apache"> Apache-2.0. See [LICENSE](LICENSE).
+
+<sub>Brand icons from [theSVG](https://thesvg.org) (CC0-1.0 / MIT / Apache-2.0 per icon). They are used only to name compatible technologies; all trademarks belong to their owners, and no affiliation or endorsement is implied.</sub>
