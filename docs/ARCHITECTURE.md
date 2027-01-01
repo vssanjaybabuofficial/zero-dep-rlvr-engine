@@ -11,6 +11,10 @@ Prefill, decode and mixed batches all go through the same attention call. The ne
 
 For each layer, the cache is a pair of tensors `[num_blocks, block_size, n_kv_heads, head_dim]`. `BlockManager` is a free list over block ids, and each `Sequence` owns a `block_table`. A token at position `p` lives in slot `block_table[p // bs] * bs + p % bs`.
 
+### Prefix caching
+
+A full block is cached under the key `(parent_block_id, token_tuple)`. That identifies its whole prefix exactly, with no hashing and no collisions, because a block id names one prefix while it is referenced. On first allocation, a sequence reuses every matching leading block, increments its refcount, and starts computing after those blocks. Only blocks that end *before* the last prompt token are shared. Every sequence therefore computes at least one token, and writes only into its own blocks, so shared blocks are immutable and no copy-on-write is needed. Sequences admitted in the same step as a block's owner still read correct values, because each layer writes all new K/V before running attention. Freeing walks a block table backwards (children before parents) and drops cache entries when a refcount reaches zero. For GRPO, a prompt of length `P` sampled `G` times costs about `P + G·(P mod block_size)` prefill tokens instead of `G·P`.
+
 ## Scheduler
 
 Each step does two things:
@@ -49,6 +53,13 @@ train_step(examples):
 ```
 
 Old logprobs are recomputed with the dense path rather than taken from the engine's sampling logprobs, so the importance ratio compares like with like. The kernels differ numerically, and the engine's logprobs also include temperature and top-p.
+
+## Training memory
+
+- **Chunked logprobs** (`chunked_token_logprobs`): the trainer needs per-token logprobs, not logits. The LM head runs over chunks of only the loss-carrying positions, and each chunk is wrapped in activation checkpointing. The fp32 `[B, T, vocab]` tensor (about 10 GB for 16 × 1K tokens at Qwen's 152K vocabulary) is never materialized.
+- **Gradient checkpointing** (`model.gradient_checkpointing = True`) recomputes each decoder layer in backward.
+- **LoRA** (`zengine.lora`) follows the wrapped layer's TP sharding. On column-parallel layers, A is replicated and B split, with `copy_to_parallel` summing A's gradient. On row-parallel layers, A is split and B replicated, with `all_reduce` on the partial products. The frozen base doubles as the KL reference (`disable_lora`), so no model copy is needed.
+- **Dynamic sampling** (DAPO): groups with identical rewards have zero advantage and teach nothing. With `dynamic_sampling=True`, `train_step(batch, refill=iterator)` replaces them with groups from fresh prompts. Reward metrics come from the first round only, so refilling cannot inflate them.
 
 ## Verifier safety
 

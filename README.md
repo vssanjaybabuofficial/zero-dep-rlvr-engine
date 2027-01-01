@@ -70,11 +70,11 @@ Rollouts run on the same `nn.Module` that is being trained, so every rollout use
 | <img src="docs/assets/icons/pytorch.svg" height="18" alt="PyTorch"> **Model** | Llama / Qwen2 family: RMSNorm, GQA, SwiGLU, RoPE (default, linear, Llama-3 scaling), q/k/v bias, tied embeddings. Logits match HF `transformers` (parity tests included). |
 | <img src="docs/assets/icons/huggingface.svg" height="18" alt="Hugging Face"> **Tokenizer** | Built-in byte-level BPE that loads HF `tokenizer.json` (Llama-3, Qwen2/2.5, DeepSeek-R1-Distill, GPT-2) and matches `tokenizers` output exactly. Special-token injection guard (`parse_special=False`). Chat templates render the checkpoint's own Jinja <img src="docs/assets/icons/jinja.svg" height="18" alt="Jinja"> template if `jinja2` is installed, with built-in ChatML and Llama-3 renderers otherwise. |
 | <img src="docs/assets/icons/huggingface.svg" height="18" alt="Hugging Face"> **Checkpoints** | Built-in memory-mapped `safetensors` reader/writer. Loads HF directories directly and shards tensors per rank while loading. |
-| <img src="docs/assets/icons/pytorch.svg" height="18" alt="PyTorch"> **Inference** | Paged KV cache with a block manager; continuous batching that mixes prefill and decode in one ragged batch; recompute preemption when memory runs out; greedy, temperature, top-k, top-p, min-p and repetition-penalty sampling with per-token logprobs; the model author's defaults load from `generation_config.json`; seeded and deterministic. |
+| <img src="docs/assets/icons/pytorch.svg" height="18" alt="PyTorch"> **Inference** | Paged KV cache with a block manager; exact, ref-counted **prefix caching**, so a GRPO group's samples prefill their shared prompt once; continuous batching that mixes prefill and decode in one ragged batch; recompute preemption when memory runs out; greedy, temperature, top-k, top-p, min-p and repetition-penalty sampling with per-token logprobs; the model author's defaults load from `generation_config.json`; seeded and deterministic. |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/icons/nvidia-dark.svg"><img src="docs/assets/icons/nvidia-light.svg" height="18" alt="NVIDIA"></picture> **Kernels** | Triton RMSNorm, SwiGLU, paged flash-decoding attention, and an opt-in paged varlen prefill attention (`ZENGINE_TRITON_PREFILL=1`) that reads K/V straight from the pages for ragged prefill, chunked-prefill and decode rows. Each has a pure-PyTorch reference fallback (CPU/MPS) and a reference-parity test. |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/icons/nvidia-dark.svg"><img src="docs/assets/icons/nvidia-light.svg" height="18" alt="NVIDIA"></picture> **Distributed** | Megatron-style tensor parallelism (column/row-parallel linears, vocab-parallel embedding) on `torch.distributed`. Collectives are autograd-aware, so the same code trains under TP. SPMD launch with `torchrun`. |
 | <img src="docs/assets/icons/python.svg" height="18" alt="Python"> **RLVR** | Math (`\boxed{}`, LaTeX-aware normalization, exact fractions), code execution (per-test partial credit, resource limits, anti-forgery nonce), exact-match, regex-format and weighted composite verifiers. |
-| <img src="docs/assets/icons/pytorch.svg" height="18" alt="PyTorch"> **GRPO** | Group-relative advantages (optional std scaling, as in Dr. GRPO), clipped ratio with DAPO clip-higher, k3 KL to a frozen reference, token- or sequence-mean loss, micro-batched gradient accumulation with global normalization, zero-variance group filtering. |
+| <img src="docs/assets/icons/pytorch.svg" height="18" alt="PyTorch"> **GRPO** | Group-relative advantages (optional std scaling, as in Dr. GRPO), clipped ratio with DAPO clip-higher, k3 KL to a frozen reference, token- or sequence-mean loss, micro-batched gradient accumulation with global normalization, zero-variance group filtering. DAPO **dynamic sampling** that refills zero-signal groups with fresh prompts; **LoRA** (tensor-parallel; the frozen base serves as the KL reference, so no model copy); **chunked logprobs** that never build the `[B, T, vocab]` logits tensor; optional gradient checkpointing. |
 
 ## Install
 
@@ -132,6 +132,22 @@ for batch in loader:                      # batch: [{"prompt": ..., "answer": ..
     metrics = trainer.train_step(batch)   # rollout -> verify -> advantages -> update
 ```
 
+Cheaper training on one GPU: LoRA adapters, memory savers, and DAPO dynamic sampling:
+
+```python
+from zengine.lora import apply_lora, save_lora
+
+apply_lora(model, r=16, alpha=32)   # freezes the base; call before building the trainer
+trainer = GRPOTrainer(model, tok, verifier, GRPOConfig(
+    group_size=16, kl_coef=0.01,                 # KL reference = base model with adapters disabled
+    gradient_checkpointing=True, logprob_chunk_size=1024,
+    dynamic_sampling=True))                      # replace groups where every sample scored the same
+prompts = iter(dataset)
+for _ in range(steps):
+    trainer.train_step([next(prompts) for _ in range(8)], refill=prompts)
+save_lora(model, "adapter.safetensors")
+```
+
 ### See RL learn, on CPU, in about 20 seconds
 
 ```bash
@@ -169,7 +185,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for design notes.
 - [x] Triton paged varlen prefill attention (opt-in until benchmarked on Ampere+)
 - [ ] Split-K decode for long contexts; length-aware prefill dispatch
 - [ ] CUDA graphs for decode steps
-- [ ] Prefix caching (shared prompt blocks across a GRPO group)
+- [x] Prefix caching (shared prompt blocks across a GRPO group)
+- [x] LoRA, chunked logprobs, gradient checkpointing, DAPO dynamic sampling
 - [ ] Chunked prefill
 - [ ] Data-parallel and FSDP training alongside TP, with a separate rollout/train placement option
 - [ ] Async / off-policy rollouts with importance-ratio correction
