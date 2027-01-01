@@ -166,7 +166,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for design notes.
 
 - [x] Zero-dependency byte-level BPE tokenizer (load `tokenizer.json`) and chat templates
 - [ ] SentencePiece/byte-fallback tokenizers (Llama-2, Mistral, Gemma)
-- [ ] Triton prefill (varlen flash) attention, plus split-K decode for long contexts
+- [x] Triton paged varlen prefill attention (opt-in until benchmarked on Ampere+)
+- [ ] Split-K decode for long contexts; length-aware prefill dispatch
 - [ ] CUDA graphs for decode steps
 - [ ] Prefix caching (shared prompt blocks across a GRPO group)
 - [ ] Chunked prefill
@@ -183,14 +184,18 @@ Pre-alpha. `develop` is the integration branch; `main` only receives reviewed re
 
 | Check | Result |
 |---|---|
-| Triton kernels vs PyTorch references (`pytest -m cuda`) | 10/10 passed: RMSNorm fp16/bf16, SwiGLU, paged decode attention (MHA and GQA) |
+| Triton kernels vs PyTorch references (`pytest -m cuda`) | 15/15 passed: RMSNorm fp16/bf16, SwiGLU, paged decode attention (MHA and GQA), paged prefill attention (fp16/fp32, head dim 64/128, chunked-prefill rows) |
 | GPU generation, Triton on vs off | identical tokens |
-| Full test suite on the GPU machine | 52 passed (4 network tests skipped) |
+| Full test suite on the GPU machine | 57 passed (network and bf16-on-T4 tests skipped) |
 | Tensor parallel TP=2 over NCCL vs 1 GPU | max logit diff 1.5e-6, identical greedy generations |
 | Decode throughput, 1B-class model, bf16, 32 seqs | **336 tok/s with Triton** vs 104 tok/s reference path (3.2×) |
+| End-to-end, 1B-class, fp16, 32 × 512-token prompts → 128 tokens | **505 tok/s** vs 102 tok/s with Triton disabled (4.9×) |
+| Prefill, 1B-class, fp16, 16 × 1024 tokens | 4,350 tok/s default (SDPA); **6,165 tok/s** with opt-in Triton prefill |
 | Toy GRPO on GPU | greedy accuracy 0.04 → 0.88 in 200 steps (28 s) |
 
 T4 has no native bf16, so these throughput numbers are a lower bound. Expect much more on Ampere or newer.
+
+Why Triton prefill is opt-in: Triton 3.6 emits no tensor-core (`mma`) instructions on sm75, so the kernel does its matmuls as plain FMAs. In isolation it is 5–20× slower than SDPA's hand-written kernels. Inside the engine it still wins at 1K-token prompts, because it avoids the reference path's per-sequence K/V gather and GQA expansion, but it loses at 4K tokens, where attention FLOPs dominate. On Ampere+, Triton does use tensor cores; benchmarks there are needed before turning it on by default.
 
 ## License
 

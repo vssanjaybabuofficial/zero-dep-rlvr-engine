@@ -22,15 +22,17 @@ def main() -> None:
     ap.add_argument("--num-prompts", type=int, default=32)
     ap.add_argument("--prompt-len", type=int, default=128)
     ap.add_argument("--max-tokens", type=int, default=128)
+    ap.add_argument("--dtype", default=None, help="default: bfloat16 on CUDA, float32 on CPU")
+    ap.add_argument("--prefill-only", action="store_true", help="measure prompt processing (1 output token)")
     args = ap.parse_args()
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.bfloat16 if dev == "cuda" else torch.float32
+    dtype = getattr(torch, args.dtype) if args.dtype else (torch.bfloat16 if dev == "cuda" else torch.float32)
     model = Transformer(ModelConfig(max_position_embeddings=4096, **PRESETS[args.preset])).to(dev, dtype).eval()
     engine = LLMEngine(model, EngineConfig(num_kv_blocks=None if dev == "cuda" else 2048))
     g = torch.Generator().manual_seed(0)
     prompts = torch.randint(0, model.cfg.vocab_size, (args.num_prompts, args.prompt_len), generator=g).tolist()
-    sp = SamplingParams(temperature=1.0, max_tokens=args.max_tokens, ignore_eos=True)
+    sp = SamplingParams(temperature=1.0, max_tokens=1 if args.prefill_only else args.max_tokens, ignore_eos=True)
 
     engine.generate(prompts[:2], SamplingParams(max_tokens=4))  # warm-up
     if dev == "cuda":
@@ -40,8 +42,12 @@ def main() -> None:
     if dev == "cuda":
         torch.cuda.synchronize()
     dt = time.perf_counter() - t0
+    if args.prefill_only:
+        n = args.num_prompts * args.prompt_len
+        print(f"{args.preset} on {dev} ({dtype}): prefill {n} prompt tokens in {dt:.2f}s -> {n / dt:.0f} tok/s")
+        return
     n = sum(len(o.token_ids) for o in outs)
-    print(f"{args.preset} on {dev}: {n} generated tokens in {dt:.2f}s -> {n / dt:.1f} tok/s "
+    print(f"{args.preset} on {dev} ({dtype}): {n} generated tokens in {dt:.2f}s -> {n / dt:.1f} tok/s "
           f"({engine.stats.steps} steps, {engine.stats.preemptions} preemptions)")
 
 

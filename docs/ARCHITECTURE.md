@@ -22,7 +22,9 @@ Preemption never changes results: `test_preemption_under_tiny_cache_gives_same_r
 
 ## Kernels and dispatch
 
-`zengine.kernels` picks Triton when `triton` imports, the tensor is on CUDA, autograd is not needed, and `ZENGINE_DISABLE_TRITON` is unset. Otherwise it uses `kernels/reference.py`. The paged decode kernel runs one program per (sequence, head) with an online softmax over KV blocks. It is used only for pure-decode steps with power-of-two `head_dim` and `block_size`. Prefill uses the reference path (SDPA per sequence). A varlen Triton prefill kernel is on the roadmap.
+`zengine.kernels` picks Triton when `triton` imports, the tensor is on CUDA, autograd is not needed, and `ZENGINE_DISABLE_TRITON` is unset. Otherwise it uses `kernels/reference.py`. The paged decode kernel runs one program per (sequence, head) with an online softmax over KV blocks. It is used only for pure-decode steps with power-of-two `head_dim` and `block_size`.
+
+Batches containing prompts use the reference path (SDPA per sequence) by default. `ZENGINE_TRITON_PREFILL=1` switches them to `_paged_prefill_kernel`, a flash-attention kernel with grid (sequence, head, query block). It gathers K/V page by page through the block table, applies the causal mask on absolute positions, so chunked-prefill and decode rows share the same launch, and stops each query block's KV loop at its last query row. Tile sizes are measured: on sm75, Triton generates no tensor-core code, and 32×32 tiles were fastest (64×64 spilled and ran 10× slower). Ampere+ defaults to 64×64 for head dim ≤ 64. bf16 on pre-Ampere GPUs always uses the reference.
 
 ## Tensor parallelism
 
