@@ -75,3 +75,20 @@ def test_load_weights_roundtrip_with_tied_embeddings(tmp_path):
     with torch.no_grad():
         assert torch.allclose(src(x), dst(x))
     assert dst.lm_head.weight is dst.model.embed_tokens.weight
+
+
+def test_config_reads_both_rope_formats(tmp_path):
+    import json
+
+    from zengine.config import ModelConfig
+
+    base = dict(vocab_size=8, hidden_size=16, num_hidden_layers=1, num_attention_heads=2, intermediate_size=32)
+    scaling = {"rope_type": "llama3", "factor": 8.0, "original_max_position_embeddings": 64}
+    (tmp_path / "old.json").write_text(json.dumps(base | {"rope_theta": 5e5, "rope_scaling": scaling}))
+    (tmp_path / "new.json").write_text(json.dumps(base | {"rope_parameters": {"rope_theta": 5e5, **scaling}}))
+    (tmp_path / "plain.json").write_text(json.dumps(base | {"rope_parameters": {"rope_theta": 1e6, "rope_type": "default"}}))
+    old, new = ModelConfig.from_hf(tmp_path / "old.json"), ModelConfig.from_hf(tmp_path / "new.json")
+    assert old.rope_theta == new.rope_theta == 5e5
+    assert old.rope_scaling["factor"] == new.rope_scaling["factor"] == 8.0
+    plain = ModelConfig.from_hf(tmp_path / "plain.json")
+    assert plain.rope_theta == 1e6 and plain.rope_scaling is None

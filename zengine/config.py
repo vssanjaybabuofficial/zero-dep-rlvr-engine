@@ -42,6 +42,15 @@ class ModelConfig:
         arch = (hf.get("architectures") or [""])[0]
         eos = hf.get("eos_token_id")
         eos_list = eos if isinstance(eos, list) else ([] if eos is None else [eos])
+        # transformers>=5 writes a single "rope_parameters" dict (theta included);
+        # older checkpoints use top-level "rope_theta" and "rope_scaling".
+        rope = hf.get("rope_parameters")
+        if rope:
+            rope_theta = rope.get("rope_theta", 10000.0)
+            rope_scaling = rope if rope.get("rope_type", "default") != "default" else None
+        else:
+            rope_theta = hf.get("rope_theta", 10000.0)
+            rope_scaling = hf.get("rope_scaling")
         return cls(
             vocab_size=hf["vocab_size"],
             dim=hf["hidden_size"],
@@ -50,8 +59,8 @@ class ModelConfig:
             n_kv_heads=hf.get("num_key_value_heads", hf["num_attention_heads"]),
             ffn_dim=hf["intermediate_size"],
             norm_eps=hf.get("rms_norm_eps", 1e-5),
-            rope_theta=hf.get("rope_theta", 10000.0),
-            rope_scaling=hf.get("rope_scaling"),
+            rope_theta=rope_theta,
+            rope_scaling=rope_scaling,
             max_position_embeddings=hf.get("max_position_embeddings", 4096),
             tie_word_embeddings=hf.get("tie_word_embeddings", False),
             attention_bias=hf.get("attention_bias", arch.startswith("Qwen2")),
