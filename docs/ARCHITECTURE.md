@@ -1,0 +1,53 @@
+# Architecture notes
+
+## Two forward paths, one set of weights
+
+`Transformer.forward(ids[B, T])` is a plain causal forward pass: no cache, with autograd. It is used for training and for scoring logprobs.
+`Transformer.forward_paged(ids[N], positions[N], meta, kv_caches)` is the engine path. All sequences in a step are concatenated into one ragged token list of length N. `AttentionMetadata` records, for each sequence, how many new tokens it has (`query_lens`), its total cached length (`context_lens`), its physical KV blocks (`block_tables`) and where each new token's K/V is written (`slot_mapping`).
+
+Prefill, decode and mixed batches all go through the same attention call. The new queries of a sequence are always its *last* `query_len` tokens, with a causal mask against the full context. `tests/test_model.py` checks that the paged path reproduces the dense path token for token.
+
+## Paged KV cache
+
+For each layer, the cache is a pair of tensors `[num_blocks, block_size, n_kv_heads, head_dim]`. `BlockManager` is a free list over block ids, and each `Sequence` owns a `block_table`. A token at position `p` lives in slot `block_table[p // bs] * bs + p % bs`.
+
+## Scheduler
+
+Each step does two things:
+
+1. **Decode**: every running sequence gets one new token. If the cache cannot grow, the most recently admitted sequence is preempted (its blocks are freed and it goes back to the front of the waiting queue). When it is re-admitted it is recomputed from prompt plus outputs so far.
+2. **Admit**: waiting sequences are prefilled while the token budget (`max_num_batched_tokens`), sequence cap (`max_num_seqs`) and free blocks allow.
+
+Preemption never changes results: `test_preemption_under_tiny_cache_gives_same_results` checks this.
+
+## Kernels and dispatch
+
+`zengine.kernels` picks Triton when `triton` imports, the tensor is on CUDA, autograd is not needed, and `ZENGINE_DISABLE_TRITON` is unset. Otherwise it uses `kernels/reference.py`. The paged decode kernel runs one program per (sequence, head) with an online softmax over KV blocks. It is used only for pure-decode steps with power-of-two `head_dim` and `block_size`. Prefill uses the reference path (SDPA per sequence). A varlen Triton prefill kernel is on the roadmap.
+
+## Tensor parallelism
+
+| Layer | Split | Forward comm | Backward comm |
+|---|---|---|---|
+| q/k/v, gate/up (`ColumnParallelLinear`) | output features | none | all-reduce of input grad |
+| o, down (`RowParallelLinear`) | input features | all-reduce | none |
+| embeddings (`VocabParallelEmbedding`) | vocab | all-reduce | none |
+| lm_head (`ColumnParallelLinear(gather_output)`) | vocab | all-gather | slice |
+
+That comes to 2 all-reduces per layer, the Megatron pattern. The engine runs SPMD: every rank schedules identically and samples with the same seed, and since logits are all-gathered, all ranks emit identical tokens without broadcasting them. `tests/test_tensor_parallel.py` runs TP=2 on CPU/gloo and checks logits, gradients and generations against a single process.
+
+## RLVR loop
+
+```
+train_step(examples):
+  rollout   engine.generate(prompt × G)     # current weights, no sync
+  verify    verify_batch(verifier, texts)   # threads; code runs in subprocesses
+  advantage (r - mean_g) / (std_g + eps)
+  old_lp    dense forward, no grad          # recomputed, not taken from the engine
+  update    for epoch: micro-batches → clipped PG (+ k3 KL) → one optimizer step
+```
+
+Old logprobs are recomputed with the dense path rather than taken from the engine's sampling logprobs, so the importance ratio compares like with like. The kernels differ numerically, and the engine's logprobs also include temperature and top-p.
+
+## Verifier safety
+
+`CodeVerifier` runs each program in a fresh subprocess with a wall-clock timeout, CPU and address-space rlimits (where the OS supports them), an isolated interpreter (`-I`) and a temporary working directory. The pass count is reported next to a random nonce that is sent over stdin and read *before* the generated code runs, so printing a fake score or exiting early earns nothing. This protects against accidents and casual reward hacking. It is **not** a security boundary: use containers or VMs for untrusted code at scale.
