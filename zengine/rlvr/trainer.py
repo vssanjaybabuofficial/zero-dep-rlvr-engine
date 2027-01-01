@@ -1,0 +1,191 @@
+"""On-policy GRPO trainer: rollout -> verify -> advantages -> update.
+
+The inference engine wraps the *same* ``nn.Module`` that is being trained,
+so every rollout uses the latest weights with no weight-sync step. Under
+tensor parallelism the parallel layers' autograd-aware collectives make the
+same loop work unchanged on every rank.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import random
+import time
+from dataclasses import dataclass, field
+
+import torch
+
+from zengine.inference.engine import EngineConfig, LLMEngine
+from zengine.inference.sampler import SamplingParams
+from zengine.model.llama import Transformer
+from zengine.rlvr.grpo import group_advantages, policy_loss, token_logprobs
+from zengine.rlvr.verifiers import Verifier, verify_batch
+
+
+@dataclass
+class GRPOConfig:
+    group_size: int = 8
+    max_new_tokens: int = 256
+    temperature: float = 1.0
+    top_p: float = 1.0
+    lr: float = 1e-6
+    weight_decay: float = 0.0
+    betas: tuple[float, float] = (0.9, 0.99)
+    max_grad_norm: float = 1.0
+    clip_eps: float = 0.2
+    clip_eps_high: float | None = None
+    kl_coef: float = 0.0
+    loss_agg: str = "token_mean"
+    scale_adv_by_std: bool = True
+    ppo_epochs: int = 1
+    micro_batch_size: int = 16
+    drop_zero_variance_groups: bool = False
+    verifier_workers: int = 8
+    prompt_key: str = "prompt"
+    seed: int = 0
+    engine: EngineConfig = field(default_factory=EngineConfig)
+
+
+@dataclass
+class Rollout:
+    example: dict
+    prompt_ids: list[int]
+    completion_ids: list[int]
+    text: str
+    reward: float
+    advantage: float = 0.0
+
+
+class GRPOTrainer:
+    def __init__(
+        self,
+        model: Transformer,
+        tokenizer,
+        verifier: Verifier,
+        config: GRPOConfig | None = None,
+        ref_model: Transformer | None = None,
+        optimizer: torch.optim.Optimizer | None = None,
+    ):
+        self.model = model
+        self.tok = tokenizer
+        self.verifier = verifier
+        self.cfg = cfg = config or GRPOConfig()
+        self.engine = LLMEngine(model, cfg.engine, eos_token_ids=[tokenizer.eos_token_id])
+        if cfg.kl_coef > 0 and ref_model is None:
+            ref_model = copy.deepcopy(model)
+        self.ref_model = ref_model.eval().requires_grad_(False) if ref_model is not None else None
+        self.optimizer = optimizer or torch.optim.AdamW(
+            [p for p in model.parameters() if p.requires_grad],
+            lr=cfg.lr, betas=cfg.betas, weight_decay=cfg.weight_decay,
+        )
+        self.pad_id = getattr(tokenizer, "pad_token_id", None) or 0
+        self.rng = random.Random(cfg.seed)
+        self.global_step = 0
+
+    # ----------------------------------------------------------- rollouts
+    def rollout(self, examples: list[dict]) -> list[Rollout]:
+        g = self.cfg.group_size
+        prompts = [self.tok.encode(ex[self.cfg.prompt_key]) for ex in examples]
+        rep_prompts = [p for p in prompts for _ in range(g)]
+        sp = SamplingParams(temperature=self.cfg.temperature, top_p=self.cfg.top_p, max_tokens=self.cfg.max_new_tokens)
+        self.model.eval()
+        outs = self.engine.generate(rep_prompts, sp)
+        eos = self.tok.eos_token_id
+        texts = [self.tok.decode([t for t in o.token_ids if t != eos]) for o in outs]
+        rep_examples = [ex for ex in examples for _ in range(g)]
+        rewards = verify_batch(self.verifier, texts, rep_examples, self.cfg.verifier_workers)
+        adv = group_advantages(torch.tensor(rewards), g, self.cfg.scale_adv_by_std)
+        return [
+            Rollout(ex, p, o.token_ids, t, r, a)
+            for ex, p, o, t, r, a in zip(rep_examples, rep_prompts, outs, texts, rewards, adv.tolist())
+        ]
+
+    # ----------------------------------------------------------- batching
+    def _collate(self, rollouts: list[Rollout]):
+        dev = next(self.model.parameters()).device
+        seqs = [r.prompt_ids + r.completion_ids for r in rollouts]
+        width = max(map(len, seqs))
+        ids = torch.full((len(seqs), width), self.pad_id, dtype=torch.long)
+        mask = torch.zeros(len(seqs), width - 1)
+        for i, (r, s) in enumerate(zip(rollouts, seqs)):
+            ids[i, : len(s)] = torch.tensor(s)
+            # target position j predicts token j+1; completion tokens start at len(prompt)
+            mask[i, len(r.prompt_ids) - 1 : len(s) - 1] = 1.0
+        adv = torch.tensor([r.advantage for r in rollouts])
+        return ids.to(dev), mask.to(dev), adv.to(dev)
+
+    @torch.no_grad()
+    def _logprobs(self, model, ids: torch.Tensor) -> torch.Tensor:
+        mb = self.cfg.micro_batch_size
+        return torch.cat([token_logprobs(model(ids[i : i + mb]), ids[i : i + mb]) for i in range(0, len(ids), mb)])
+
+    # ----------------------------------------------------------- update
+    def train_step(self, examples: list[dict]) -> dict[str, float]:
+        cfg = self.cfg
+        t0 = time.perf_counter()
+        rollouts = self.rollout(examples)
+        t_rollout = time.perf_counter() - t0
+        rewards = torch.tensor([r.reward for r in rollouts]).view(-1, cfg.group_size)
+        zero_var = (rewards.std(dim=1, unbiased=False) == 0).tolist()
+        metrics: dict[str, float] = {
+            "reward_mean": float(rewards.mean()),
+            "reward_std": float(rewards.std(unbiased=False)),
+            "frac_zero_variance_groups": sum(zero_var) / len(zero_var),
+            "completion_len": sum(len(r.completion_ids) for r in rollouts) / len(rollouts),
+            "time_rollout_s": t_rollout,
+        }
+        if cfg.drop_zero_variance_groups:
+            g = cfg.group_size
+            rollouts = [r for i, r in enumerate(rollouts) if not zero_var[i // g]]
+            if not rollouts:
+                self.global_step += 1
+                return metrics | {"skipped": 1.0}
+
+        ids, mask, adv = self._collate(rollouts)
+        self.model.eval()
+        old_lp = self._logprobs(self.model, ids)
+        ref_lp = self._logprobs(self.ref_model, ids) if self.ref_model is not None else None
+
+        self.model.train()
+        mb = cfg.micro_batch_size
+        denom = float(mask.sum()) if cfg.loss_agg == "token_mean" else float(len(rollouts))
+        agg: dict[str, float] = {}
+        n_micro = 0
+        for _ in range(cfg.ppo_epochs):
+            order = list(range(len(rollouts)))
+            self.rng.shuffle(order)
+            self.optimizer.zero_grad(set_to_none=True)
+            total = 0.0
+            for s in range(0, len(order), mb):
+                idx = torch.tensor(order[s : s + mb], device=ids.device)
+                lp = token_logprobs(self.model(ids[idx]), ids[idx])
+                loss, m = policy_loss(
+                    lp, old_lp[idx], adv[idx], mask[idx],
+                    clip_eps=cfg.clip_eps, clip_eps_high=cfg.clip_eps_high,
+                    ref_logprobs=ref_lp[idx] if ref_lp is not None else None, kl_coef=cfg.kl_coef,
+                    loss_agg=cfg.loss_agg, denominator=denom,
+                )
+                loss.backward()
+                total += float(loss.detach())
+                for k, v in m.items():
+                    agg[k] = agg.get(k, 0.0) + v
+                n_micro += 1
+            gn = torch.nn.utils.clip_grad_norm_(self.model.parameters(), cfg.max_grad_norm)
+            self.optimizer.step()
+        self.model.eval()
+        self.global_step += 1
+        metrics.update({k: v / n_micro for k, v in agg.items()})
+        metrics.update(loss=total, grad_norm=float(gn) if math.isfinite(float(gn)) else float("nan"))
+        metrics["time_step_s"] = time.perf_counter() - t0
+        return metrics
+
+    def evaluate(self, examples: list[dict], max_new_tokens: int | None = None) -> float:
+        """Greedy pass@1 mean reward."""
+        self.model.eval()
+        prompts = [self.tok.encode(ex[self.cfg.prompt_key]) for ex in examples]
+        sp = SamplingParams(temperature=0.0, max_tokens=max_new_tokens or self.cfg.max_new_tokens)
+        outs = self.engine.generate(prompts, sp)
+        eos = self.tok.eos_token_id
+        texts = [self.tok.decode([t for t in o.token_ids if t != eos]) for o in outs]
+        return sum(verify_batch(self.verifier, texts, examples, self.cfg.verifier_workers)) / len(examples)
