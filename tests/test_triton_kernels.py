@@ -83,6 +83,46 @@ def test_dispatcher_routes_mixed_batches_to_prefill_kernel(monkeypatch):
     torch.testing.assert_close(out, ref, atol=5e-3, rtol=5e-3)
 
 
+def test_mixed_batches_split_decode_rows_to_the_triton_kernel(monkeypatch):
+    from zengine import kernels
+
+    monkeypatch.delenv("ZENGINE_TRITON_PREFILL", raising=False)
+    torch.manual_seed(0)
+    kc = torch.randn(64, 16, 2, 64, device="cuda", dtype=torch.float16)
+    vc = torch.randn_like(kc)
+    bt = torch.arange(64, device="cuda", dtype=torch.int32).view(4, 16)
+    ql, cl = [1, 30, 1, 7], [120, 30, 5, 60]
+    q = torch.randn(sum(ql), 8, 64, device="cuda", dtype=torch.float16)
+    calls = []
+    real = kernels._tk.paged_decode_attention
+    monkeypatch.setattr(kernels._tk, "paged_decode_attention", lambda *a, **k: calls.append(1) or real(*a, **k))
+    out = kernels.paged_attention(q, kc, vc, bt, cl, ql, 0.125)
+    ref = reference.paged_attention(q, kc, vc, bt, cl, ql, 0.125)
+    assert calls, "decode rows should use the Triton kernel"
+    torch.testing.assert_close(out, ref, atol=5e-3, rtol=5e-3)
+
+
+def test_continuous_batching_with_mixed_steps_matches_reference(monkeypatch):
+    """Few slots and many requests: most steps mix new prompts with decodes."""
+    from zengine import EngineConfig, LLMEngine, ModelConfig, SamplingParams, Transformer
+
+    torch.manual_seed(0)
+    cfg = ModelConfig(vocab_size=512, dim=256, n_layers=2, n_heads=8, n_kv_heads=2, ffn_dim=512,
+                      max_position_embeddings=512)
+    model = Transformer(cfg).cuda().eval()
+    prompts = [torch.randint(0, 512, (n,)).tolist() for n in (5, 33, 12, 70, 9, 21, 48, 3)]
+    sp = SamplingParams(temperature=0, max_tokens=24)
+
+    def run():
+        return LLMEngine(model, EngineConfig(block_size=16, num_kv_blocks=128, max_num_seqs=3),
+                         eos_token_ids=[]).generate(prompts, sp)
+
+    fast = run()
+    monkeypatch.setenv("ZENGINE_DISABLE_TRITON", "1")
+    slow = run()
+    assert [o.token_ids for o in fast] == [o.token_ids for o in slow]
+
+
 def test_engine_generation_same_with_and_without_triton(monkeypatch):
     """End to end on GPU: the Triton decode path must reproduce the
     PyTorch reference path token for token."""

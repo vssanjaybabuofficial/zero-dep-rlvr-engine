@@ -58,6 +58,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--data-dir", default=None)
+    ap.add_argument("--cache-dir", default=None, help="where to download the model (default: <out>/../models)")
     return ap.parse_args()
 
 
@@ -72,7 +73,8 @@ def main() -> None:
 
     model_dir = Path(args.model)
     if not model_dir.exists():
-        model_dir = snapshot_download(args.model, out.parent / "models" / args.model.replace("/", "--"))
+        cache = Path(args.cache_dir) if args.cache_dir else out.parent / "models"
+        model_dir = snapshot_download(args.model, cache / args.model.replace("/", "--"))
     dtype = getattr(torch, args.dtype) if args.dtype else (torch.float16 if device == "cuda" else torch.float32)
     amp = (args.amp if args.amp != "none" else None) if args.amp else ("fp16" if device == "cuda" else None)
     if dtype != torch.float32 and amp is None:
