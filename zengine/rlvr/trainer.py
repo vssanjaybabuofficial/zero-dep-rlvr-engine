@@ -21,7 +21,7 @@ from zengine.inference.engine import EngineConfig, LLMEngine
 from zengine.inference.sampler import SamplingParams
 from zengine.lora import disable_lora, has_lora
 from zengine.model.llama import Transformer
-from zengine.rlvr.grpo import group_advantages, policy_loss, token_logprobs
+from zengine.rlvr.grpo import chunked_token_logprobs, group_advantages, policy_loss, token_logprobs
 from zengine.rlvr.verifiers import Verifier, verify_batch
 
 
@@ -46,6 +46,10 @@ class GRPOConfig:
     # DAPO dynamic sampling: drop groups whose rewards are all equal (zero
     # advantage, no learning signal) and refill the batch with fresh prompts
     # from the `refill` iterator passed to train_step.
+    # Memory: LM-head logprobs in chunks over completion tokens only (0 = full
+    # [B, T, vocab] logits), and per-layer activation recomputation.
+    logprob_chunk_size: int = 1024
+    gradient_checkpointing: bool = False
     dynamic_sampling: bool = False
     max_refill_rounds: int = 4
     verifier_workers: int = 8
@@ -94,6 +98,7 @@ class GRPOTrainer:
             lr=cfg.lr, betas=cfg.betas, weight_decay=cfg.weight_decay,
         )
         self.pad_id = getattr(tokenizer, "pad_token_id", None) or 0
+        model.gradient_checkpointing = cfg.gradient_checkpointing
         self.rng = random.Random(cfg.seed)
         self.global_step = 0
 
@@ -143,10 +148,15 @@ class GRPOTrainer:
         adv = torch.tensor([r.advantage for r in rollouts])
         return ids.to(dev), mask.to(dev), adv.to(dev)
 
+    def _token_logprobs(self, model, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        if self.cfg.logprob_chunk_size > 0:
+            return chunked_token_logprobs(model, ids, mask, self.cfg.logprob_chunk_size)
+        return token_logprobs(model(ids), ids)
+
     @torch.no_grad()
-    def _logprobs(self, model, ids: torch.Tensor) -> torch.Tensor:
+    def _logprobs(self, model, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         mb = self.cfg.micro_batch_size
-        return torch.cat([token_logprobs(model(ids[i : i + mb]), ids[i : i + mb]) for i in range(0, len(ids), mb)])
+        return torch.cat([self._token_logprobs(model, ids[i : i + mb], mask[i : i + mb]) for i in range(0, len(ids), mb)])
 
     # ----------------------------------------------------------- update
     def _split_groups(self, rollouts: list[Rollout]) -> tuple[list[list[Rollout]], list[bool]]:
@@ -200,12 +210,12 @@ class GRPOTrainer:
 
         ids, mask, adv = self._collate(rollouts)
         self.model.eval()
-        old_lp = self._logprobs(self.model, ids)
+        old_lp = self._logprobs(self.model, ids, mask)
         if self.ref_model is not None:
-            ref_lp = self._logprobs(self.ref_model, ids)
+            ref_lp = self._logprobs(self.ref_model, ids, mask)
         elif self._ref_is_base:
             with disable_lora(self.model):
-                ref_lp = self._logprobs(self.model, ids)
+                ref_lp = self._logprobs(self.model, ids, mask)
         else:
             ref_lp = None
 
@@ -221,7 +231,7 @@ class GRPOTrainer:
             total = 0.0
             for s in range(0, len(order), mb):
                 idx = torch.tensor(order[s : s + mb], device=ids.device)
-                lp = token_logprobs(self.model(ids[idx]), ids[idx])
+                lp = self._token_logprobs(self.model, ids[idx], mask[idx])
                 loss, m = policy_loss(
                     lp, old_lp[idx], adv[idx], mask[idx],
                     clip_eps=cfg.clip_eps, clip_eps_high=cfg.clip_eps_high,

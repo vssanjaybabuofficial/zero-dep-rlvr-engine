@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from zengine import kernels
 from zengine.config import ModelConfig
@@ -181,6 +182,8 @@ class Transformer(nn.Module):
         # Kept out of the module's buffers so .to(bfloat16) and meta-device
         # init can never degrade it; moved to the right device lazily.
         self._inv_freq = rope_inv_freq(cfg.head_dim, cfg.rope_theta, cfg.rope_scaling)
+        # Recompute each layer's activations in backward instead of storing them.
+        self.gradient_checkpointing = False
 
     def _cos_sin(self, positions: torch.Tensor):
         if self._inv_freq.device != positions.device:
@@ -189,6 +192,22 @@ class Transformer(nn.Module):
         return freqs.cos().unsqueeze(-2), freqs.sin().unsqueeze(-2)  # broadcast over heads
 
     # ------------------------------------------------------------ dense path
+    def forward_hidden(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``[B, T]`` token ids -> ``[B, T, dim]`` final normed hidden states."""
+        if positions is None:
+            positions = torch.arange(input_ids.shape[1], device=input_ids.device)
+        cos, sin = self._cos_sin(positions)
+        h = self.model.embed_tokens(input_ids)
+        ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        for layer in self.model.layers:
+            h = checkpoint(layer, h, cos, sin, attn_mask, use_reentrant=False) if ckpt else layer(h, cos, sin, attn_mask)
+        return self.model.norm(h)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -197,13 +216,7 @@ class Transformer(nn.Module):
     ) -> torch.Tensor:
         """``[B, T]`` token ids -> ``[B, T, vocab]`` logits. Right-padding is
         safe under the causal mask; pass ``attn_mask`` for anything else."""
-        if positions is None:
-            positions = torch.arange(input_ids.shape[1], device=input_ids.device)
-        cos, sin = self._cos_sin(positions)
-        h = self.model.embed_tokens(input_ids)
-        for layer in self.model.layers:
-            h = layer(h, cos, sin, attn_mask)
-        return self.lm_head(self.model.norm(h))
+        return self.lm_head(self.forward_hidden(input_ids, positions, attn_mask))
 
     # ------------------------------------------------------------ paged path
     def forward_paged(
