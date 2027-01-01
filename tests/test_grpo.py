@@ -66,3 +66,39 @@ def test_grpo_learns_toy_task_end_to_end():
     assert "kl" in m and m["grad_norm"] >= 0
     after = trainer.evaluate(data)
     assert before < 1.0 and after == 1.0, (before, after)
+
+
+def _toy_trainer(**cfg_kw):
+    torch.manual_seed(0)
+    tok = CharTokenizer("0123456789+=")
+    cfg = ModelConfig(vocab_size=tok.vocab_size, dim=32, n_layers=1, n_heads=2, n_kv_heads=1, ffn_dim=64,
+                      max_position_embeddings=32)
+
+    def verifier(completion, ex):  # "dead" prompts never vary; "live" ones depend on the sample
+        return 0.0 if ex["kind"] == "dead" else float(completion[:1] in "02468")
+
+    kw = dict(group_size=8, max_new_tokens=2, lr=1e-3, micro_batch_size=64, verifier_workers=1,
+              engine=EngineConfig(block_size=4, num_kv_blocks=256))
+    kw.update(cfg_kw)
+    return GRPOTrainer(Transformer(cfg), tok, verifier, GRPOConfig(**kw))
+
+
+def test_dynamic_sampling_refills_zero_variance_groups():
+    trainer = _toy_trainer(dynamic_sampling=True)
+    dead = [{"prompt": "1+1=", "kind": "dead"}, {"prompt": "2+2=", "kind": "dead"}]
+    live = iter([{"prompt": f"{i}+3=", "kind": "live"} for i in range(50)])
+    before = [p.detach().clone() for p in trainer.model.parameters()]
+    m = trainer.train_step(dead, refill=live)
+    assert m["frac_zero_variance_groups"] == 1.0  # first round had no signal at all...
+    assert m["groups_kept"] == 2 and m["refill_rounds"] >= 1 and "skipped" not in m  # ...refill fixed it
+    assert any(not torch.equal(a, b) for a, b in zip(before, trainer.model.parameters()))
+
+
+def test_zero_variance_batch_is_skipped_without_refill():
+    dead = [{"prompt": "1+1=", "kind": "dead"}]
+    for kw in ({"dynamic_sampling": True}, {"drop_zero_variance_groups": True}):
+        trainer = _toy_trainer(**kw)
+        before = [p.detach().clone() for p in trainer.model.parameters()]
+        m = trainer.train_step(dead)
+        assert m.get("skipped") == 1.0 and m["groups_kept"] == 0
+        assert all(torch.equal(a, b) for a, b in zip(before, trainer.model.parameters()))

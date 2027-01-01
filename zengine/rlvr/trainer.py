@@ -13,6 +13,7 @@ import math
 import random
 import time
 from dataclasses import dataclass, field
+from typing import Iterator
 
 import torch
 
@@ -41,6 +42,11 @@ class GRPOConfig:
     ppo_epochs: int = 1
     micro_batch_size: int = 16
     drop_zero_variance_groups: bool = False
+    # DAPO dynamic sampling: drop groups whose rewards are all equal (zero
+    # advantage, no learning signal) and refill the batch with fresh prompts
+    # from the `refill` iterator passed to train_step.
+    dynamic_sampling: bool = False
+    max_refill_rounds: int = 4
     verifier_workers: int = 8
     prompt_key: str = "prompt"
     # Wrap prompts with the tokenizer's chat template (instruct models). An
@@ -140,26 +146,54 @@ class GRPOTrainer:
         return torch.cat([token_logprobs(model(ids[i : i + mb]), ids[i : i + mb]) for i in range(0, len(ids), mb)])
 
     # ----------------------------------------------------------- update
-    def train_step(self, examples: list[dict]) -> dict[str, float]:
+    def _split_groups(self, rollouts: list[Rollout]) -> tuple[list[list[Rollout]], list[bool]]:
+        g = self.cfg.group_size
+        groups = [rollouts[i : i + g] for i in range(0, len(rollouts), g)]
+        zero_var = [len({r.reward for r in grp}) == 1 for grp in groups]
+        return groups, zero_var
+
+    def train_step(self, examples: list[dict], refill: Iterator[dict] | None = None) -> dict[str, float]:
+        """One GRPO update on ``examples`` (one group of ``group_size``
+        rollouts each). With ``dynamic_sampling`` and a ``refill`` iterator,
+        zero-variance groups are replaced by groups from fresh prompts until
+        the batch is full again or ``max_refill_rounds`` is reached."""
         cfg = self.cfg
         t0 = time.perf_counter()
         rollouts = self.rollout(examples)
-        t_rollout = time.perf_counter() - t0
         rewards = torch.tensor([r.reward for r in rollouts]).view(-1, cfg.group_size)
-        zero_var = (rewards.std(dim=1, unbiased=False) == 0).tolist()
+        groups, zero_var = self._split_groups(rollouts)
         metrics: dict[str, float] = {
+            # first-round statistics: an unbiased view of current policy quality
             "reward_mean": float(rewards.mean()),
             "reward_std": float(rewards.std(unbiased=False)),
             "frac_zero_variance_groups": sum(zero_var) / len(zero_var),
             "completion_len": sum(len(r.completion_ids) for r in rollouts) / len(rollouts),
-            "time_rollout_s": t_rollout,
         }
-        if cfg.drop_zero_variance_groups:
-            g = cfg.group_size
-            rollouts = [r for i, r in enumerate(rollouts) if not zero_var[i // g]]
-            if not rollouts:
+
+        if cfg.dynamic_sampling or cfg.drop_zero_variance_groups:
+            kept = [grp for grp, z in zip(groups, zero_var) if not z]
+            rounds = prompts_used = 0
+            if cfg.dynamic_sampling and refill is not None:
+                while len(kept) < len(examples) and rounds < cfg.max_refill_rounds:
+                    # oversample by the observed zero-variance rate, at least the deficit
+                    keep_rate = max(len(kept), 1) / max(len(groups), 1)
+                    want = min(4 * len(examples), max(1, round((len(examples) - len(kept)) / max(keep_rate, 0.25))))
+                    fresh = [ex for _, ex in zip(range(want), refill)]
+                    if not fresh:
+                        break
+                    more, more_zero = self._split_groups(self.rollout(fresh))
+                    groups += more
+                    kept += [grp for grp, z in zip(more, more_zero) if not z]
+                    rounds += 1
+                    prompts_used += len(fresh)
+            kept = kept[: len(examples)]
+            metrics.update(groups_kept=float(len(kept)), refill_rounds=float(rounds), refill_prompts=float(prompts_used))
+            if not kept:
                 self.global_step += 1
+                metrics["time_rollout_s"] = time.perf_counter() - t0
                 return metrics | {"skipped": 1.0}
+            rollouts = [r for grp in kept for r in grp]
+        metrics["time_rollout_s"] = time.perf_counter() - t0
 
         ids, mask, adv = self._collate(rollouts)
         self.model.eval()
