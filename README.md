@@ -210,6 +210,26 @@ Pre-alpha. `develop` is the integration branch; `main` only receives reviewed re
 | Prefill, 1B-class, fp16, 16 × 1024 tokens | 4,350 tok/s default (SDPA); **6,165 tok/s** with opt-in Triton prefill |
 | Toy GRPO on GPU | greedy accuracy 0.04 → 0.88 in 200 steps (28 s) |
 
+#### Efficient RL (same T4 machine)
+
+GRPO rollouts, 1B-class model, fp16, 16 prompts × 16 samples, 512-token prompts, 128 new tokens:
+
+| | Prompt tokens computed | Throughput |
+|---|---|---|
+| Prefix caching off | 131,072 | 526 tok/s |
+| **Prefix caching on** (default) | **12,032** (−91%) | **735 tok/s** (1.4×) |
+
+Peak activation + gradient memory for one training step of a Qwen2.5-0.5B-shaped model (494M params, 152K vocabulary, fp16, 1,024-token sequences, loss on the last 768):
+
+| | batch 2 | batch 4 | batch 8 |
+|---|---|---|---|
+| Full logits (naive) | 7.50 GiB | out of memory | out of memory |
+| Chunked logprobs | 5.43 GiB | 8.15 GiB | out of memory |
+| Chunked + gradient checkpointing | 2.67 GiB | 2.77 GiB | 2.96 GiB |
+| **LoRA r=16** + chunked + checkpointing | **2.42 GiB** | **2.51 GiB** | **2.70 GiB** |
+
+LoRA's larger saving is in optimizer state, which these numbers leave out. AdamW on all 494M parameters keeps about 4 GB of fp32 moments; on the adapters alone, it keeps a few MB.
+
 T4 has no native bf16, so these throughput numbers are a lower bound. Expect much more on Ampere or newer.
 
 Why Triton prefill is opt-in: Triton 3.6 emits no tensor-core (`mma`) instructions on sm75, so the kernel does its matmuls as plain FMAs. In isolation it is 5–20× slower than SDPA's hand-written kernels. Inside the engine it still wins at 1K-token prompts, because it avoids the reference path's per-sequence K/V gather and GQA expansion, but it loses at 4K tokens, where attention FLOPs dominate. On Ampere+, Triton does use tensor cores; benchmarks there are needed before turning it on by default.
