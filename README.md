@@ -177,7 +177,20 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for design notes.
 
 ## Status
 
-Pre-alpha. `develop` is the integration branch; `main` only receives reviewed releases. The Triton kernels have parity tests, but those only run on CUDA machines, so please report any GPU results.
+Pre-alpha. `develop` is the integration branch; `main` only receives reviewed releases.
+
+### GPU validation (Kaggle, 2× Tesla T4, torch 2.11 / CUDA 13.0 / Triton 3.6)
+
+| Check | Result |
+|---|---|
+| Triton kernels vs PyTorch references (`pytest -m cuda`) | 10/10 passed: RMSNorm fp16/bf16, SwiGLU, paged decode attention (MHA and GQA) |
+| GPU generation, Triton on vs off | identical tokens |
+| Full test suite on the GPU machine | 52 passed (4 network tests skipped) |
+| Tensor parallel TP=2 over NCCL vs 1 GPU | max logit diff 1.5e-6, identical greedy generations |
+| Decode throughput, 1B-class model, bf16, 32 seqs | **336 tok/s with Triton** vs 104 tok/s reference path (3.2×) |
+| Toy GRPO on GPU | greedy accuracy 0.04 → 0.88 in 200 steps (28 s) |
+
+T4 has no native bf16, so these throughput numbers are a lower bound. Expect much more on Ampere or newer.
 
 ## License
 
