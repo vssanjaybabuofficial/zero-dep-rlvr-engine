@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zengine"
+version = "0.1.0.dev0"
+description = "Zero-dependency PyTorch + Triton distributed inference and verifiable RLVR post-training engine"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = ["torch>=2.3"]
+
+[project.optional-dependencies]
+triton = ["triton>=3.0"]
+dev = ["pytest>=8"]
+# test-only reference implementations for parity checks; never imported by zengine
+parity = ["transformers>=4.45", "tokenizers>=0.20", "jinja2>=3"]
+
+[tool.setuptools.packages.find]
+include = ["zengine*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "cuda: requires a CUDA GPU",
+    "slow: longer-running end-to-end tests",
+    "network: downloads public files from the Hugging Face Hub (ZENGINE_NETWORK_TESTS=1)",
+]
