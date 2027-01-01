@@ -163,6 +163,16 @@ One command runs the whole pipeline, with no extra packages:
 
 Outputs go to `--out`: `metrics.jsonl`, `samples.jsonl`, `summary.json`, `adapter.safetensors`, `checkpoints/`.
 
+**First run** (Kaggle T4; Qwen2.5-0.5B-Instruct; 100 steps × 16 prompts × 8 samples; LoRA r=32; lr 5e-5):
+
+| | GSM8K test, greedy pass@1 | uses `\boxed{}` |
+|---|---|---|
+| Base model (1,319 problems) | 49.96% | 94.0% |
+| Step 50 / 75 (500-problem subset) | 52.0% / 52.6% | 98.8% / 98.4% |
+| Step 100 (1,319 problems) | 50.42% | 99.2% |
+
+Training reward (sampled at temperature 1.0) rose from 0.63 to about 0.74 and plateaued after step 40. Greedy test accuracy moved by less than its ±1.4-point standard error. In this short run (about 20% of an epoch), RL mainly made sampled answers more reliable and fixed the answer format. It has not yet raised greedy accuracy; that needs longer runs (several hundred steps). With the mixed-batch attention fix, a full 1,319-problem evaluation now takes 174 s on a T4 (it was 2,555 s).
+
 ### See RL learn, on CPU, in about 20 seconds
 
 ```bash
