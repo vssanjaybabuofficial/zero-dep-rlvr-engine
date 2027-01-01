@@ -43,3 +43,26 @@ def test_paged_decode_attention(heads, kv_heads):
     out = tk.paged_decode_attention(q, kc, vc, bt, torch.tensor(ctx, device="cuda", dtype=torch.int32), d**-0.5)
     ref = reference.paged_attention(q, kc, vc, bt, ctx, [1] * len(ctx), d**-0.5)
     torch.testing.assert_close(out, ref, atol=2e-3, rtol=2e-3)
+
+
+def test_engine_generation_same_with_and_without_triton(monkeypatch):
+    """End to end on GPU: the Triton decode path must reproduce the
+    PyTorch reference path token for token."""
+    from zengine import EngineConfig, LLMEngine, ModelConfig, SamplingParams, Transformer
+
+    torch.manual_seed(0)
+    cfg = ModelConfig(vocab_size=512, dim=256, n_layers=2, n_heads=8, n_kv_heads=2, ffn_dim=512,
+                      max_position_embeddings=512)
+    model = Transformer(cfg).cuda().eval()
+    prompts = [torch.randint(0, 512, (n,)).tolist() for n in (3, 40, 17, 90)]
+    sp = SamplingParams(temperature=0, max_tokens=32)
+
+    def run():
+        return LLMEngine(model, EngineConfig(block_size=16, num_kv_blocks=128), eos_token_ids=[]).generate(prompts, sp)
+
+    with_triton = run()
+    monkeypatch.setenv("ZENGINE_DISABLE_TRITON", "1")
+    reference = run()
+    for a, b in zip(with_triton, reference):
+        assert a.token_ids == b.token_ids
+        assert max(abs(x - y) for x, y in zip(a.logprobs, b.logprobs)) < 1e-3
