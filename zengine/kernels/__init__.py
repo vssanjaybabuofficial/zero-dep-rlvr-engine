@@ -52,9 +52,11 @@ def swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
 store_kv = reference.store_kv
 
 
-def _prefill_supported(q: torch.Tensor) -> bool:
+def _prefill_supported(q: torch.Tensor, k_cache_dtype: torch.dtype) -> bool:
     if os.environ.get("ZENGINE_TRITON_PREFILL") != "1":
         return False
+    if q.dtype != k_cache_dtype:
+        return False  # e.g. fp16 queries under autocast with an fp32 cache
     if q.shape[-1] < 16:
         return False  # tl.dot needs every tile dimension >= 16
     if q.dtype == torch.bfloat16:
@@ -71,7 +73,7 @@ def paged_attention(q, k_cache, v_cache, block_tables, context_lens, query_lens,
         cl = torch.tensor(context_lens, dtype=torch.int32, device=q.device)
         if all(ql == 1 for ql in query_lens):
             return _tk.paged_decode_attention(q, k_cache, v_cache, block_tables, cl, scale)
-        if _prefill_supported(q):
+        if _prefill_supported(q, k_cache.dtype):
             cu = torch.tensor([0, *query_lens], dtype=torch.int32, device=q.device).cumsum(0, dtype=torch.int32)
             return _tk.paged_prefill_attention(
                 q, k_cache, v_cache, block_tables, cu, cl, max(query_lens), scale

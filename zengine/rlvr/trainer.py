@@ -9,6 +9,7 @@ same loop work unchanged on every rank.
 from __future__ import annotations
 
 import copy
+import contextlib
 from pathlib import Path
 import math
 import random
@@ -51,6 +52,10 @@ class GRPOConfig:
     # from the `refill` iterator passed to train_step.
     # Memory: LM-head logprobs in chunks over completion tokens only (0 = full
     # [B, T, vocab] logits), and per-layer activation recomputation.
+    # Mixed precision: "fp16" or "bf16" autocast for rollouts and training.
+    # Trainable parameters must be fp32; frozen ones (a LoRA base) may be
+    # half precision. fp16 adds dynamic loss scaling. None = off.
+    amp: str | None = None
     logprob_chunk_size: int = 1024
     gradient_checkpointing: bool = False
     dynamic_sampling: bool = False
@@ -100,12 +105,26 @@ class GRPOTrainer:
             [p for p in model.parameters() if p.requires_grad],
             lr=cfg.lr, betas=cfg.betas, weight_decay=cfg.weight_decay,
         )
+        self.device_type = next(model.parameters()).device.type
+        if cfg.amp not in (None, "fp16", "bf16"):
+            raise ValueError("amp must be None, 'fp16' or 'bf16'")
+        self.amp_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(cfg.amp)
+        if self.amp_dtype is not None and any(p.dtype != torch.float32 for p in model.parameters() if p.requires_grad):
+            raise ValueError("amp expects fp32 master weights for trainable parameters "
+                             "(load in float32, or use LoRA with dtype=torch.float32 on a half-precision base)")
+        use_scaler = cfg.amp == "fp16" and self.device_type == "cuda"
+        self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
         self.pad_id = getattr(tokenizer, "pad_token_id", None) or 0
         model.gradient_checkpointing = cfg.gradient_checkpointing
         self.rng = random.Random(cfg.seed)
         self.global_step = 0
 
     # ----------------------------------------------------------- rollouts
+    def autocast(self):
+        if self.amp_dtype is None:
+            return contextlib.nullcontext()
+        return torch.autocast(self.device_type, dtype=self.amp_dtype)
+
     def encode_prompt(self, example: dict) -> list[int]:
         if not self.cfg.use_chat_template:
             return self.tok.encode(example[self.cfg.prompt_key])
@@ -123,7 +142,8 @@ class GRPOTrainer:
         rep_prompts = [p for p in prompts for _ in range(g)]
         sp = SamplingParams(temperature=self.cfg.temperature, top_p=self.cfg.top_p, max_tokens=self.cfg.max_new_tokens)
         self.model.eval()
-        outs = self.engine.generate(rep_prompts, sp)
+        with self.autocast():
+            outs = self.engine.generate(rep_prompts, sp)
         texts = [self._decode(o.token_ids) for o in outs]
         rep_examples = [ex for ex in examples for _ in range(g)]
         rewards = verify_batch(self.verifier, texts, rep_examples, self.cfg.verifier_workers)
@@ -152,9 +172,10 @@ class GRPOTrainer:
         return ids.to(dev), mask.to(dev), adv.to(dev)
 
     def _token_logprobs(self, model, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        if self.cfg.logprob_chunk_size > 0:
-            return chunked_token_logprobs(model, ids, mask, self.cfg.logprob_chunk_size)
-        return token_logprobs(model(ids), ids)
+        with self.autocast():
+            if self.cfg.logprob_chunk_size > 0:
+                return chunked_token_logprobs(model, ids, mask, self.cfg.logprob_chunk_size)
+            return token_logprobs(model(ids), ids)
 
     @torch.no_grad()
     def _logprobs(self, model, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -241,13 +262,19 @@ class GRPOTrainer:
                     ref_logprobs=ref_lp[idx] if ref_lp is not None else None, kl_coef=cfg.kl_coef,
                     loss_agg=cfg.loss_agg, denominator=denom,
                 )
-                loss.backward()
+                (self.scaler.scale(loss) if self.scaler else loss).backward()
                 total += float(loss.detach())
                 for k, v in m.items():
                     agg[k] = agg.get(k, 0.0) + v
                 n_micro += 1
+            if self.scaler:
+                self.scaler.unscale_(self.optimizer)
             gn = torch.nn.utils.clip_grad_norm_(self.model.parameters(), cfg.max_grad_norm)
-            self.optimizer.step()
+            if self.scaler:  # skips the step if gradients overflowed
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                self.optimizer.step()
         self.model.eval()
         self.global_step += 1
         metrics.update({k: v / n_micro for k, v in agg.items()})
@@ -276,6 +303,7 @@ class GRPOTrainer:
             "torch_rng": torch.get_rng_state(),
             "engine_rng": self.engine.generator.get_state(),
             "tp_size": world,
+            "scaler": self.scaler.state_dict() if self.scaler else None,
         }, path / f"trainer_state{suffix}.pt")
         return path
 
@@ -295,6 +323,8 @@ class GRPOTrainer:
         self.rng.setstate(state["py_rng"])
         torch.set_rng_state(state["torch_rng"])
         self.engine.generator.set_state(state["engine_rng"])
+        if self.scaler and state.get("scaler"):
+            self.scaler.load_state_dict(state["scaler"])
 
     def evaluate(self, examples: list[dict], max_new_tokens: int | None = None,
                  verifier: Verifier | None = None, return_outputs: bool = False):
@@ -303,7 +333,8 @@ class GRPOTrainer:
         self.model.eval()
         prompts = [self.encode_prompt(ex) for ex in examples]
         sp = SamplingParams(temperature=0.0, max_tokens=max_new_tokens or self.cfg.max_new_tokens)
-        outs = self.engine.generate(prompts, sp)
+        with self.autocast():
+            outs = self.engine.generate(prompts, sp)
         texts = [self._decode(o.token_ids) for o in outs]
         scores = verify_batch(verifier or self.verifier, texts, examples, self.cfg.verifier_workers)
         mean = sum(scores) / len(examples)
