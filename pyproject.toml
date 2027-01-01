@@ -14,6 +14,8 @@ dependencies = ["torch>=2.3"]
 [project.optional-dependencies]
 triton = ["triton>=3.0"]
 dev = ["pytest>=8"]
+# test-only reference implementations for parity checks; never imported by zengine
+parity = ["transformers>=4.45", "tokenizers>=0.20", "jinja2>=3"]
 
 [tool.setuptools.packages.find]
 include = ["zengine*"]
@@ -23,4 +25,5 @@ testpaths = ["tests"]
 markers = [
     "cuda: requires a CUDA GPU",
     "slow: longer-running end-to-end tests",
+    "network: downloads public files from the Hugging Face Hub (ZENGINE_NETWORK_TESTS=1)",
 ]

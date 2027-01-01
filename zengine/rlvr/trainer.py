@@ -43,6 +43,10 @@ class GRPOConfig:
     drop_zero_variance_groups: bool = False
     verifier_workers: int = 8
     prompt_key: str = "prompt"
+    # Wrap prompts with the tokenizer's chat template (instruct models). An
+    # example may also carry a ready-made "messages" list.
+    use_chat_template: bool = False
+    system_prompt: str | None = None
     seed: int = 0
     engine: EngineConfig = field(default_factory=EngineConfig)
 
@@ -71,7 +75,8 @@ class GRPOTrainer:
         self.tok = tokenizer
         self.verifier = verifier
         self.cfg = cfg = config or GRPOConfig()
-        self.engine = LLMEngine(model, cfg.engine, eos_token_ids=[tokenizer.eos_token_id])
+        eos = {tokenizer.eos_token_id, *model.cfg.eos_token_id} - {None}
+        self.engine = LLMEngine(model, cfg.engine, eos_token_ids=sorted(eos))
         if cfg.kl_coef > 0 and ref_model is None:
             ref_model = copy.deepcopy(model)
         self.ref_model = ref_model.eval().requires_grad_(False) if ref_model is not None else None
@@ -84,15 +89,25 @@ class GRPOTrainer:
         self.global_step = 0
 
     # ----------------------------------------------------------- rollouts
+    def encode_prompt(self, example: dict) -> list[int]:
+        if not self.cfg.use_chat_template:
+            return self.tok.encode(example[self.cfg.prompt_key])
+        messages = example.get("messages")
+        if messages is None:
+            messages = [{"role": "user", "content": example[self.cfg.prompt_key]}]
+            if self.cfg.system_prompt:
+                messages.insert(0, {"role": "system", "content": self.cfg.system_prompt})
+        text = self.tok.apply_chat_template(messages, add_generation_prompt=True)
+        return self.tok.encode(text, add_special_tokens=False)  # the template already has BOS
+
     def rollout(self, examples: list[dict]) -> list[Rollout]:
         g = self.cfg.group_size
-        prompts = [self.tok.encode(ex[self.cfg.prompt_key]) for ex in examples]
+        prompts = [self.encode_prompt(ex) for ex in examples]
         rep_prompts = [p for p in prompts for _ in range(g)]
         sp = SamplingParams(temperature=self.cfg.temperature, top_p=self.cfg.top_p, max_tokens=self.cfg.max_new_tokens)
         self.model.eval()
         outs = self.engine.generate(rep_prompts, sp)
-        eos = self.tok.eos_token_id
-        texts = [self.tok.decode([t for t in o.token_ids if t != eos]) for o in outs]
+        texts = [self._decode(o.token_ids) for o in outs]
         rep_examples = [ex for ex in examples for _ in range(g)]
         rewards = verify_batch(self.verifier, texts, rep_examples, self.cfg.verifier_workers)
         adv = group_advantages(torch.tensor(rewards), g, self.cfg.scale_adv_by_std)
@@ -100,6 +115,10 @@ class GRPOTrainer:
             Rollout(ex, p, o.token_ids, t, r, a)
             for ex, p, o, t, r, a in zip(rep_examples, rep_prompts, outs, texts, rewards, adv.tolist())
         ]
+
+    def _decode(self, ids: list[int]) -> str:
+        stop = self.engine.eos
+        return self.tok.decode([t for t in ids if t not in stop])
 
     # ----------------------------------------------------------- batching
     def _collate(self, rollouts: list[Rollout]):
@@ -183,9 +202,8 @@ class GRPOTrainer:
     def evaluate(self, examples: list[dict], max_new_tokens: int | None = None) -> float:
         """Greedy pass@1 mean reward."""
         self.model.eval()
-        prompts = [self.tok.encode(ex[self.cfg.prompt_key]) for ex in examples]
+        prompts = [self.encode_prompt(ex) for ex in examples]
         sp = SamplingParams(temperature=0.0, max_tokens=max_new_tokens or self.cfg.max_new_tokens)
         outs = self.engine.generate(prompts, sp)
-        eos = self.tok.eos_token_id
-        texts = [self.tok.decode([t for t in o.token_ids if t != eos]) for o in outs]
+        texts = [self._decode(o.token_ids) for o in outs]
         return sum(verify_batch(self.verifier, texts, examples, self.cfg.verifier_workers)) / len(examples)
