@@ -27,6 +27,7 @@ class EngineConfig:
     max_num_batched_tokens: int = 8192
     max_model_len: int | None = None
     seed: int = 0
+    enable_prefix_caching: bool = True  # share identical prompt prefixes (e.g. a GRPO group)
 
 
 @dataclass
@@ -43,6 +44,7 @@ class EngineStats:
     prefill_tokens: int = 0
     decode_tokens: int = 0
     preemptions: int = 0
+    prefix_hit_tokens: int = 0  # prompt tokens served from shared cache blocks
     extra: dict = field(default_factory=dict)
 
 
@@ -67,7 +69,7 @@ class LLMEngine:
                 )
             else:
                 num_blocks = 1024
-        self.block_manager = BlockManager(num_blocks, cfg.block_size)
+        self.block_manager = BlockManager(num_blocks, cfg.block_size, cfg.enable_prefix_caching)
         self.kv_caches = allocate_kv_caches(
             mcfg.n_layers, num_blocks, cfg.block_size, attn.n_kv, attn.head_dim, self.dtype, self.device
         )
@@ -116,7 +118,7 @@ class LLMEngine:
             slots += [bm.slot(seq, p) for p in range(s, e)]
             qlens.append(e - s)
             clens.append(e)
-            if e - s == 1:
+            if seq.output_token_ids and e - s == 1:
                 self.stats.decode_tokens += 1
             else:
                 self.stats.prefill_tokens += e - s
@@ -153,6 +155,7 @@ class LLMEngine:
                 finished.append(seq)
         self.stats.steps += 1
         self.stats.preemptions = self.scheduler.num_preemptions
+        self.stats.prefix_hit_tokens = self.block_manager.prefix_hit_tokens
         return finished
 
     def _finish_reason(self, seq: Sequence, token: int) -> str | None:
