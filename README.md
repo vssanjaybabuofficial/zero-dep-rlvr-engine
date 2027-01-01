@@ -148,6 +148,21 @@ for _ in range(steps):
 save_lora(model, "adapter.safetensors")
 ```
 
+### Recipe: GRPO on GSM8K (one GPU)
+
+```bash
+python recipes/gsm8k_grpo.py --model Qwen/Qwen2.5-0.5B-Instruct --out runs/gsm8k --steps 100 --lr 5e-5
+python recipes/gsm8k_grpo.py --out runs/gsm8k --steps 100 --resume   # continue from the latest checkpoint
+```
+
+One command runs the whole pipeline, with no extra packages:
+- **Download:** fetches the model (built-in Hub client) and GSM8K (built-in loader).
+- **Baseline:** evaluates greedy pass@1 on the test set.
+- **Train:** GRPO with LoRA on an fp16 base with fp32 adapters under autocast, prefix-cached rollouts, DAPO dynamic sampling, chunked logprobs and gradient checkpointing.
+- **Track progress:** evaluates and checkpoints every `--eval-every` steps, then runs a final evaluation.
+
+Outputs go to `--out`: `metrics.jsonl`, `samples.jsonl`, `summary.json`, `adapter.safetensors`, `checkpoints/`.
+
 ### See RL learn, on CPU, in about 20 seconds
 
 ```bash
@@ -172,6 +187,9 @@ zengine/
   rlvr/                  verifiers, GRPO loss, trainer
   utils/safetensors.py   dependency-free safetensors I/O
   tokenizer/             HF byte-level BPE, Rust-regex translation, chat templates
+  lora.py                tensor-parallel LoRA adapters
+  hub.py, data/          stdlib Hugging Face downloader, GSM8K loader
+recipes/                 end-to-end training recipes (GSM8K GRPO)
 examples/                generate, throughput benchmark, toy RLVR
 tests/                   CPU tests; Triton tests run on CUDA; HF parity if transformers is installed
 ```
@@ -191,7 +209,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for design notes.
 - [ ] Data-parallel and FSDP training alongside TP, with a separate rollout/train placement option
 - [ ] Async / off-policy rollouts with importance-ratio correction
 - [ ] Container-sandboxed code verifier; more verifiers (SQL, JSON schema, Lean)
-- [ ] GSM8K / MATH end-to-end recipe with a small instruct model
+- [x] GSM8K end-to-end GRPO recipe (`recipes/gsm8k_grpo.py`)
+- [ ] MATH / code recipes
 
 ## Status
 
